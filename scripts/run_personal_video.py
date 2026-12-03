@@ -65,8 +65,9 @@ async def run_server(server, sock, base_url, access_url, no_browser, ready):
 
 
 def main():
-    if hasattr(sys.stderr, 'reconfigure'):
-        sys.stderr.reconfigure(errors='backslashreplace')
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-dir', type=Path, default=default_data_dir())
     parser.add_argument('--no-browser', action='store_true')
