@@ -74,6 +74,15 @@ def test_accumulator_one_missing_ocr_does_not_split_but_terminal_blank_ends_sour
     assert [(s.start_ms, s.end_ms) for s in accumulator.finish(1000)] == [(0, 750)]
 
 
+def test_accumulator_ends_at_first_blank_if_following_subtitle_changes():
+    accumulator = SubtitleAccumulator(language='zh')
+    for timestamp, text in [(0, '别走'), (250, '别走'), (500, ''),
+                            (750, '快走'), (1000, '快走')]:
+        accumulator.add(timestamp, OcrObservation(text, .95))
+    assert [(s.start_ms, s.end_ms, s.text) for s in accumulator.finish(1250)] == [
+        (0, 500, '别走'), (750, 1250, '快走')]
+
+
 def test_accumulator_does_not_fuzzy_merge_negations_or_numbers():
     accumulator = SubtitleAccumulator()
     for timestamp, text in [(0, '不要去'), (250, '要去'), (500, '12元'), (750, '13元')]:
