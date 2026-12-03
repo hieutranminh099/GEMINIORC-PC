@@ -1,0 +1,90 @@
+[
+  {
+    "start": 0,
+    "end": 3,
+    "zh": "妈妈，碗还没洗。",
+    "vi": "Mẹ ơi, bát vẫn chưa rửa.",
+    "relationship": "con nói với mẹ",
+    "check": "phủ định"
+  },
+  {
+    "start": 4,
+    "end": 7,
+    "zh": "我来洗。",
+    "vi": "Để con rửa bát.",
+    "relationship": "con nói với mẹ",
+    "check": "rửa bát theo cảnh"
+  },
+  {
+    "start": 8,
+    "end": 11,
+    "zh": "不用，你去写作业。",
+    "vi": "Thôi, con đi làm bài đi.",
+    "relationship": "mẹ nói với con",
+    "check": "đổi lượt"
+  },
+  {
+    "start": 12,
+    "end": 15,
+    "zh": "洗好了。",
+    "vi": "Rửa bát xong rồi.",
+    "relationship": "chưa rõ người nói",
+    "check": "chủ ngữ lược"
+  },
+  {
+    "start": 21,
+    "end": 24,
+    "zh": "李医生，手洗了吗？",
+    "vi": "Bác sĩ Lý, đã rửa tay chưa?",
+    "relationship": "bệnh nhân nói với bác sĩ",
+    "check": "ngữ cảnh mới"
+  },
+  {
+    "start": 25,
+    "end": 28,
+    "zh": "洗好了。",
+    "vi": "Rửa tay xong rồi.",
+    "relationship": "bác sĩ nói với bệnh nhân",
+    "check": "cùng chữ khác cảnh"
+  },
+  {
+    "start": 29,
+    "end": 32,
+    "zh": "不是两次，是三次。",
+    "vi": "Không phải hai lần, mà là ba lần.",
+    "relationship": "bác sĩ nói với bệnh nhân",
+    "check": "số và phủ định"
+  },
+  {
+    "start": 38,
+    "end": 41,
+    "zh": "将军，陛下召见。",
+    "vi": "Tướng quân, bệ hạ triệu kiến.",
+    "relationship": "sứ giả nói với tướng quân",
+    "check": "cổ trang"
+  },
+  {
+    "start": 42,
+    "end": 45,
+    "zh": "末将遵旨。",
+    "vi": "Mạt tướng tuân chỉ.",
+    "relationship": "tướng quân đáp sứ giả",
+    "check": "đổi người nói"
+  },
+  {
+    "start": 51,
+    "end": 54,
+    "zh": "以后叫我小林吧。",
+    "vi": "Sau này cứ gọi tôi là Tiểu Lâm.",
+    "relationship": "đồng nghiệp",
+    "check": "đổi quan hệ"
+  },
+  {
+    "start": 55,
+    "end": 58,
+    "zh": "好，小林。",
+    "vi": "Được, Tiểu Lâm.",
+    "relationship": "đồng nghiệp",
+    "check": "hiện đại"
+  }
+]

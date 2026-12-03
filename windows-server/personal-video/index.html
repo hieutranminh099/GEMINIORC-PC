@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dịch phim cá nhân</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body><main>
+<div class="brand">DỊCH PHIM CÁ NHÂN <span>Trên máy của bạn</span></div>
+<h1>Dịch video</h1>
+<p class="intro">Chọn một phim hoặc nhiều tập. Xem video gốc cùng phụ đề Việt sau khi dịch.</p>
+<section class="account" aria-label="Kết nối AI"><div><strong id="account-name">Kết nối ChatGPT để bắt đầu</strong><p id="account-status">Đăng nhập lần đầu và cho phép app sử dụng gói ChatGPT của bạn.</p></div><div class="actions"><button id="login">Continue with ChatGPT</button><button id="grant" class="secondary" hidden>Cho phép dùng gói ChatGPT</button><a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">Quản lý mức sử dụng ↗</a><button id="logout" class="secondary" hidden>Ngắt kết nối</button></div></section>
+<div id="notice" role="status" hidden></div>
+<div class="options"><label>Dịch bằng<select id="provider"><option value="chatgpt">Gói ChatGPT của tôi</option><option value="gemini">Gemini API của tôi</option></select></label>
+<div id="gemini-options" hidden><label>Model Gemini<input id="gemini-model" placeholder="Tên model của bạn"></label>
+<label>Khóa Gemini cho phiên này<input type="password" id="gemini-key" autocomplete="off"></label><button id="set-key" class="secondary">Dùng khóa cho phiên này</button>
+<label><input type="checkbox" id="fallback"> Tự chuyển sang ChatGPT khi Gemini quá tải</label><p>Gemini sử dụng hạn mức và cài đặt thanh toán của khóa bạn chọn.</p></div></div>
+<label class="upload" id="drop"><span class="upload-icon">↑</span><strong>Chọn hoặc kéo phim vào đây</strong><span>MP4, MKV, MOV, WebM · một phim hoặc nhiều tập</span><input id="file" type="file" multiple accept="video/*,.mkv,.mp4,.mov,.webm,.avi,.m4v,.ts" disabled></label>
+<div id="selection" aria-live="polite"></div><button id="translate" disabled>Dịch video</button>
+<p class="privacy">OCR và mốc phụ đề ở máy. Nút Dịch video cho phép gửi chữ và ngữ cảnh thoại tới nhà cung cấp đã chọn. AI lưu bản nháp.</p>
+<div id="upload-status" role="status" hidden><label for="upload-progress">Đang đưa phim vào dự án…</label><progress id="upload-progress" max="100" value="0"></progress></div>
+<details><summary>Tùy chọn</summary><div class="options"><label>Ngôn ngữ phim<select id="source"><option value="zh">Tiếng Trung</option><option value="en">Tiếng Anh</option><option value="ja">Tiếng Nhật</option><option value="ko">Tiếng Hàn</option></select></label><label>Model trong tài khoản<select id="model" disabled></select></label></div><label>Bảng tên và cặp xưng hô đã xác nhận cho phim hoặc bộ đang chọn<textarea id="glossary" maxlength="1600" placeholder="小林 = Tiểu Lâm&#10;小林→母亲 = con/mẹ"></textarea></label>
+<label>Ghi chú đầu cảnh (cho một phim)<textarea id="scene-notes" maxlength="4000" placeholder="02:15 | Mẹ nói với con trong bếp"></textarea></label><p>Ưu tiên phụ đề văn bản; nếu không có, dùng OCR vùng dưới của phim. Phim không có chữ cần bộ nhận diện giọng nói phù hợp. Các bản dịch đã lưu được giữ khi tiếp tục.</p></details>
+<section id="player-box" hidden><h2 id="playing"></h2><video id="player" controls playsinline preload="metadata"></video><p id="play-status" role="status"></p></section>
+<section aria-label="Các phim"><h2>Phim của bạn</h2><div id="jobs"><p class="empty">Phim và kết quả sẽ xuất hiện ở đây.</p></div></section>
+<footer><p id="data-location"></p><p>Đóng cửa sổ này vẫn có thể tiếp tục xử lý. Khi mở lại app, các công đoạn đã lưu được giữ.</p><button id="close-app" class="secondary">Thoát app và lưu tiến độ</button></footer>
+</main><script src="/assets/app.js"></script></body></html>
