@@ -126,8 +126,8 @@ class SubtitleAccumulator:
     """Consecutive identical observations become one occurrence, not a global dedup.
 
     With two-empty-frame confirmation a momentary OCR failure does not split a
-    cue. The cue still ends at the first blank PTS, so disappearance isn't held
-    until the second blank. Timestamp accuracy is bounded by sampling interval.
+    cue. If the following text changes or EOF is reached, an earlier blank
+    closes the previous cue. A same-text recovery still bridges one blank.
     """
     def __init__(self, *, language='', min_confidence=.5, empty_frames=2, max_segments=20000):
         self.language, self.min_confidence = language, min_confidence
@@ -150,13 +150,13 @@ class SubtitleAccumulator:
                 if self.blank_count >= self.empty_frames:
                     self._close(self.blank_start)
             return
-        self.blank_start, self.blank_count = None, 0
         if self.current and self.current['key'] == text:
+            self.blank_start, self.blank_count = None, 0
             self.current['confidence_sum'] += observation.confidence
             self.current['count'] += 1
             return
         if self.current:
-            self._close(timestamp_ms)
+            self._close(self.blank_start if self.blank_start is not None else timestamp_ms)
         self.current = dict(key=text, text=text, start_ms=timestamp_ms,
                             confidence_sum=observation.confidence, count=1)
 
