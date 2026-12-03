@@ -4,7 +4,7 @@ Chạy trên Linux hoặc máy POSIX riêng có ít nhất hai CPU khả dụng,
 
 ```sh
 python scripts/evaluate_ocr_ab.py --font "$(fc-match -f '%{file}' 'Noto Sans CJK SC')" \
-  --repeats 4 --output /tmp/ocr-ab.json
+  --repeats 4 --checkpoint-dir ./ocr-ab-runs --output ./ocr-ab.json
 python -m pytest -q tests/test_ocr_ab.py tests/test_motion_ocr_profile.py \
   tests/test_ocr_burned_in_rows.py tests/test_video_media.py
 ```
@@ -18,3 +18,5 @@ Mỗi cặp A/B chạy tuần tự với thứ tự 1–2 rồi 2–1 luân phi�
 - **Sai mốc** là cue đã ghép có ít nhất một biên sai hơn 250 ms. Báo cáo có sai số có dấu từng biên, MAE đầu/cuối, và số cue bỏ sót. MAE là `null` nếu không ghép được cue nào.
 
 Chạy trên máy rảnh và giữ nguyên file phông, các phiên bản gói và FFmpeg khi so kết quả qua nhiều lần. Số đo phản ánh bộ video tổng hợp và máy thực hiện phép đo.
+
+`--checkpoint-dir` phải là thư mục mới. Mỗi lượt OCR hoàn tất được ghi riêng trước khi chạy lượt tiếp theo, nên vẫn có dữ liệu chẩn đoán nếu lần đo bị ngắt. Dùng báo cáo đầy đủ với `python scripts/gate_ocr_ab.py ./ocr-ab.json` để quyết định; không dùng các checkpoint thiếu cặp để bật cấu hình mới.
