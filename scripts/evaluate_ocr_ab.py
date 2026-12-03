@@ -149,10 +149,26 @@ def measure(video, tools):
                 cues=[asdict(Cue(c.start_ms, c.end_ms, c.text)) for c in cues])
 
 
-def benchmark(tools, font, repeats):
+def write_report(path, value):
+    """Atomically publish a JSON file; a killed worker cannot truncate a checkpoint."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(json.dumps(value, ensure_ascii=False, indent=2) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def benchmark(tools, font, repeats, checkpoint_dir=None):
     script = Path(__file__).resolve()
+    if checkpoint_dir is not None:
+        checkpoint_dir.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='ocr-ab-') as temporary:
         video = render_fixture(tools.ffmpeg, Path(temporary), font)
+        video_sha256 = hashlib.sha256(video.read_bytes()).hexdigest()
         runs = []
         for repeat in range(1, repeats + 1):
             for threads in ((1, 2) if repeat % 2 else (2, 1)):
@@ -162,9 +178,12 @@ def benchmark(tools, font, repeats):
                     encoding='utf-8',
                 ))
                 observed = [Cue(**cue) for cue in result['cues']]
-                runs.append(dict(repeat=repeat, threads=threads,
-                                 metrics=score(TRUTH, observed), **result))
-        video_sha256 = hashlib.sha256(video.read_bytes()).hexdigest()
+                run = dict(repeat=repeat, threads=threads,
+                           metrics=score(TRUTH, observed), **result)
+                if checkpoint_dir is not None:
+                    write_report(checkpoint_dir / f'pair-{repeat:03d}-threads-{threads}.json',
+                                 dict(video_sha256=video_sha256, **run))
+                runs.append(run)
 
     summary = {}
     for threads in (1, 2):
@@ -194,6 +213,7 @@ def main():
     parser.add_argument('--font', type=Path, help='Chinese font file, e.g. Noto Sans CJK')
     parser.add_argument('--repeats', type=int, default=4, help='paired runs (default: 4)')
     parser.add_argument('--output', type=Path, help='also write the JSON report to this path')
+    parser.add_argument('--checkpoint-dir', type=Path, help='new directory for individual run reports')
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.name != 'posix':
@@ -208,10 +228,12 @@ def main():
             parser.error('--font must point to an existing Chinese font file')
         if args.repeats < 1:
             parser.error('--repeats must be positive')
-        result = benchmark(tools, args.font.resolve(), args.repeats)
+        if args.checkpoint_dir is not None and args.checkpoint_dir.exists():
+            parser.error('--checkpoint-dir must not already exist')
+        result = benchmark(tools, args.font.resolve(), args.repeats, args.checkpoint_dir)
     report = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output:
-        args.output.write_text(report + '\n', encoding='utf-8')
+        write_report(args.output, result)
     sys.stdout.buffer.write((report + '\n').encode('utf-8'))
 
 
