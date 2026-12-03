@@ -1,0 +1,231 @@
+{
+  "scope": "One exploratory cloud Linux pair on generated 8-second fixture, before timing correction. Diagnostic workload overlapped; wall times are not rollout evidence.",
+  "baseline_source": "4133bbf7488a9a8a032f3db5068ed1a7227baec9",
+  "evaluator_with_checkpoints": "f3461014b8ed295a9bc06452d8ab32a3cd0b436b",
+  "runs": [
+    {
+      "video_sha256": "a0b1f9f50158656fdd6ea2ec5d8dc4b8fde98fe89005ad750844cd2c3f30bafc",
+      "repeat": 1,
+      "threads": 1,
+      "metrics": {
+        "reference_cues": 7,
+        "observed_cues": 9,
+        "matched_cues": 7,
+        "sentence_recall": 1.0,
+        "duplicate_cues": 0,
+        "missed_cues": 0,
+        "other_unmatched_cues": 2,
+        "timing_tolerance_ms": 250,
+        "mistimed_cues": 3,
+        "start_mae_ms": 125.71428571428571,
+        "end_mae_ms": 222.85714285714286,
+        "timing": [
+          {
+            "reference_index": 0,
+            "observed_index": 1,
+            "start_error_ms": 80,
+            "end_error_ms": 520
+          },
+          {
+            "reference_index": 1,
+            "observed_index": 2,
+            "start_error_ms": 240,
+            "end_error_ms": 400
+          },
+          {
+            "reference_index": 2,
+            "observed_index": 3,
+            "start_error_ms": 160,
+            "end_error_ms": 200
+          },
+          {
+            "reference_index": 3,
+            "observed_index": 4,
+            "start_error_ms": 200,
+            "end_error_ms": 0
+          },
+          {
+            "reference_index": 4,
+            "observed_index": 6,
+            "start_error_ms": 40,
+            "end_error_ms": 440
+          },
+          {
+            "reference_index": 5,
+            "observed_index": 7,
+            "start_error_ms": 80,
+            "end_error_ms": 0
+          },
+          {
+            "reference_index": 6,
+            "observed_index": 8,
+            "start_error_ms": 80,
+            "end_error_ms": 0
+          }
+        ]
+      },
+      "wall_seconds": 64.93539311300003,
+      "cpu_seconds": 68.077508,
+      "cpu_percent": 104.83883247081,
+      "cues": [
+        {
+          "start_ms": 280,
+          "end_ms": 560,
+          "text": "程"
+        },
+        {
+          "start_ms": 560,
+          "end_ms": 1960,
+          "text": "快走"
+        },
+        {
+          "start_ms": 1960,
+          "end_ms": 3360,
+          "text": "等等"
+        },
+        {
+          "start_ms": 3360,
+          "end_ms": 4200,
+          "text": "别动"
+        },
+        {
+          "start_ms": 4200,
+          "end_ms": 4480,
+          "text": "看那边"
+        },
+        {
+          "start_ms": 4480,
+          "end_ms": 5040,
+          "text": "销"
+        },
+        {
+          "start_ms": 5040,
+          "end_ms": 6440,
+          "text": "快走"
+        },
+        {
+          "start_ms": 6440,
+          "end_ms": 7000,
+          "text": "我来了"
+        },
+        {
+          "start_ms": 7560,
+          "end_ms": 8000,
+          "text": "回家吧"
+        }
+      ]
+    },
+    {
+      "video_sha256": "a0b1f9f50158656fdd6ea2ec5d8dc4b8fde98fe89005ad750844cd2c3f30bafc",
+      "repeat": 1,
+      "threads": 2,
+      "metrics": {
+        "reference_cues": 7,
+        "observed_cues": 9,
+        "matched_cues": 7,
+        "sentence_recall": 1.0,
+        "duplicate_cues": 0,
+        "missed_cues": 0,
+        "other_unmatched_cues": 2,
+        "timing_tolerance_ms": 250,
+        "mistimed_cues": 3,
+        "start_mae_ms": 125.71428571428571,
+        "end_mae_ms": 222.85714285714286,
+        "timing": [
+          {
+            "reference_index": 0,
+            "observed_index": 1,
+            "start_error_ms": 80,
+            "end_error_ms": 520
+          },
+          {
+            "reference_index": 1,
+            "observed_index": 2,
+            "start_error_ms": 240,
+            "end_error_ms": 400
+          },
+          {
+            "reference_index": 2,
+            "observed_index": 3,
+            "start_error_ms": 160,
+            "end_error_ms": 200
+          },
+          {
+            "reference_index": 3,
+            "observed_index": 4,
+            "start_error_ms": 200,
+            "end_error_ms": 0
+          },
+          {
+            "reference_index": 4,
+            "observed_index": 6,
+            "start_error_ms": 40,
+            "end_error_ms": 440
+          },
+          {
+            "reference_index": 5,
+            "observed_index": 7,
+            "start_error_ms": 80,
+            "end_error_ms": 0
+          },
+          {
+            "reference_index": 6,
+            "observed_index": 8,
+            "start_error_ms": 80,
+            "end_error_ms": 0
+          }
+        ]
+      },
+      "wall_seconds": 69.66181100799997,
+      "cpu_seconds": 202.16746,
+      "cpu_percent": 290.21275369482294,
+      "cues": [
+        {
+          "start_ms": 280,
+          "end_ms": 560,
+          "text": "程"
+        },
+        {
+          "start_ms": 560,
+          "end_ms": 1960,
+          "text": "快走"
+        },
+        {
+          "start_ms": 1960,
+          "end_ms": 3360,
+          "text": "等等"
+        },
+        {
+          "start_ms": 3360,
+          "end_ms": 4200,
+          "text": "别动"
+        },
+        {
+          "start_ms": 4200,
+          "end_ms": 4480,
+          "text": "看那边"
+        },
+        {
+          "start_ms": 4480,
+          "end_ms": 5040,
+          "text": "销"
+        },
+        {
+          "start_ms": 5040,
+          "end_ms": 6440,
+          "text": "快走"
+        },
+        {
+          "start_ms": 6440,
+          "end_ms": 7000,
+          "text": "我来了"
+        },
+        {
+          "start_ms": 7560,
+          "end_ms": 8000,
+          "text": "回家吧"
+        }
+      ]
+    }
+  ]
+}
