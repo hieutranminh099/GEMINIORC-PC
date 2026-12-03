@@ -73,3 +73,36 @@ def test_fixture_is_reproducible_and_contains_only_video(tmp_path):
     ], text=True)
     assert streams.strip() == 'video,200'
     assert score(TRUTH, TRUTH)['sentence_recall'] == 1
+
+
+def test_keeps_completed_run_if_next_worker_fails(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import evaluate_ocr_ab as ab
+
+    font = tmp_path / 'font'
+    font.write_bytes(b'font')
+    checkpoint_dir = tmp_path / 'checkpoints'
+
+    def render(_ffmpeg, directory, _font):
+        video = directory / 'video.mkv'
+        video.write_bytes(b'one fixture')
+        return video
+
+    def worker(args, *, env, **_kwargs):
+        if env['GEMINI_OCR_TWO_THREADS'] == '1':
+            raise subprocess.CalledProcessError(1, args)
+        return json.dumps(dict(cues=[], wall_seconds=1, cpu_seconds=1))
+
+    monkeypatch.setattr(ab, 'render_fixture', render)
+    monkeypatch.setattr(ab.subprocess, 'check_output', worker)
+    with pytest.raises(subprocess.CalledProcessError):
+        ab.benchmark(SimpleNamespace(ffmpeg='ffmpeg'), font, 1, checkpoint_dir)
+    [completed] = checkpoint_dir.iterdir()
+    assert completed.name == 'pair-001-threads-1.json'
+    result = json.loads(completed.read_text())
+    assert result['video_sha256'] == hashlib.sha256(b'one fixture').hexdigest()
+    assert result['metrics']['missed_cues'] == len(TRUTH)
+    with pytest.raises(FileExistsError):
+        ab.benchmark(SimpleNamespace(ffmpeg='ffmpeg'), font, 1, checkpoint_dir)
