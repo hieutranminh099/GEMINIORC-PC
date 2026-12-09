@@ -95,7 +95,16 @@ class RapidOcrRecognizer:
                 bottom = max(float(point[1]) for point in box)
                 left = min(float(point[0]) for point in box)
                 lines.append((top, bottom, left, source_text, float(confidence)))
-        return _read_subtitle_boxes(lines, preserve_rows=self.dense) if lines else OcrObservation('', 0., uncertain=True)
+        if not lines:
+            return OcrObservation('', 0., uncertain=True)
+        if self.dense:
+            # Keep a weak standalone reading, but do not concatenate weak
+            # background detections onto clearly recognized subtitle rows.
+            confident = [line for line in lines if line[4] >= .5]
+            if confident and len(confident) != len(lines):
+                observed = _read_subtitle_boxes(confident, preserve_rows=True)
+                return OcrObservation(observed.text, observed.confidence, uncertain=True)
+        return _read_subtitle_boxes(lines, preserve_rows=self.dense)
 
 
 def _read_subtitle_boxes(lines, *, preserve_rows=False):
@@ -173,7 +182,7 @@ class SubtitleAccumulator:
         if self.current and self.current['key'] == text:
             self.blank_start, self.blank_count = None, 0
             self.uncertain_start = None
-            self.current['review'] |= observation.confidence < self.min_confidence
+            self.current['review'] |= observation.uncertain or observation.confidence < self.min_confidence
             self.current['confidence_sum'] += observation.confidence
             self.current['count'] += 1
             return
@@ -182,7 +191,7 @@ class SubtitleAccumulator:
                         self.uncertain_start if self.uncertain_start is not None else timestamp_ms)
         self.current = dict(key=text, text=observation.text.strip() if self.dense else text, start_ms=timestamp_ms,
                             confidence_sum=observation.confidence, count=1,
-                            review=observation.confidence < self.min_confidence)
+                            review=observation.uncertain or observation.confidence < self.min_confidence)
 
     def _close(self, end_ms):
         if self.current is not None:

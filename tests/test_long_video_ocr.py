@@ -276,3 +276,15 @@ async def test_read_failure_keeps_last_closed_cue_checkpoint(monkeypatch):
         await video_ocr.ocr_video('fixture', None, recognizer=recognize, sample_ms=0, checkpoint=checkpoint)
     assert failure.value.code == 'ocr_frame_failed'
     assert len(saved) == 1 and saved[0][1] == 2000 and saved[0][0][0]['text'] == '前'
+
+
+def test_moving_background_weak_boxes_do_not_change_clear_dialogue():
+    recognizer = object.__new__(video_ocr.RapidOcrRecognizer)
+    recognizer.language, recognizer.dense = 'zh', True
+    rect = [[0,0],[10,0],[10,10],[0,10]]
+    boxes = [(rect, '你好朋友', .99), (rect, '福', .21)]
+    recognizer.engine = lambda image, **kwargs: (boxes, [])
+    frame = video_ocr.VideoFrame(0, 2, 2, bytes(range(12)))
+    assert recognizer(frame) == video_ocr.OcrObservation('你好朋友', .99, uncertain=True)
+    boxes.pop(0)
+    assert recognizer(frame).text == '福'
