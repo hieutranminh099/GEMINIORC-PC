@@ -36,6 +36,10 @@ LONG_OCR_ATTEMPTS = 3
 LONG_OCR_MAX_RETRY_WAIT = 60.
 
 
+class LocalCooldown(TranslationError):
+    """No provider request was issued."""
+
+
 class PersonalVideoManager:
     """Adapter to the established checkpoint/media runner, with an isolated store."""
     def __init__(self, store, client, directory, gemini):
@@ -74,7 +78,7 @@ class PersonalVideoManager:
     async def _request(self, provider, targets, source, dialogue):
         delay = self.waits.get(provider, 0)-time.time()
         if delay > 0:
-            raise TranslationError(self.wait_reasons.get(provider, 'provider_cooldown'), f'{provider} đang chờ đến hạn gửi lại.',
+            raise LocalCooldown(self.wait_reasons.get(provider, 'provider_cooldown'), f'{provider} đang chờ đến hạn gửi lại.',
                                    retry_after_ms=math.ceil(delay*1000))
         if provider == 'chatgpt' and not self.client.configured:
             raise ChatGPTError('CHATGPT_PLAN_DISABLED', 'Hãy đăng nhập và cấp quyền dùng gói ChatGPT.')
@@ -91,20 +95,44 @@ class PersonalVideoManager:
                 _atomic_json(self.cooldown_file, dict(deadlines=self.waits, reasons=self.wait_reasons))
             raise
 
+    def _gemini_delay(self):
+        delay = max(self.next_gemini_request - time.monotonic(),
+                    self.waits.get('gemini', 0) - time.time(), 0.)
+        blocked = getattr(self.gemini, 'availability_error', lambda: None)()
+        if blocked and blocked.retry_after_ms:
+            delay = max(delay, blocked.retry_after_ms / 1000)
+        return delay
+
     async def _translate_long_group(self, service, job, rows, group, context, ready, stage):
         pending = [row for row in group if not row.get('translation', '').strip()
                    and row.get('quality') != 'user_approved']
         started = time.monotonic()
         split = False
         try:
-            for attempt in range(LONG_OCR_ATTEMPTS):
+            attempt = 0
+            while attempt < LONG_OCR_ATTEMPTS:
                 if not pending:
                     return
                 targets = [cue_text(row) for row in pending]
                 source = job['options']['source']
                 # UTF-8 bytes give a conservative local estimate without an
                 # additional provider request. Include system text and schema.
-                payload = dict(targets=targets, source_language=source, **context)
+                target_ids = {r['id'] for r in targets}
+                order = context.get('turn_order', [])
+                references = {r['id']: r for r in context.get('context', [])}
+                neighbors = set()
+                for index, ident in enumerate(order):
+                    if ident in target_ids:
+                        neighbors.update(order[max(0,index-2):index+3])
+                for row in rows:
+                    if row['id'] in neighbors - target_ids:
+                        item = cue_text(row, 300)
+                        if row.get('translation'):
+                            item.update(vi=row['translation'][:300], approved=row.get('quality')=='user_approved')
+                        references[row['id']] = item
+                dialogue = dict(context, context=[references[i] for i in order if i in references
+                                                  and i in neighbors and i not in target_ids])
+                payload = dict(targets=targets, source_language=source, **dialogue)
                 estimated = len(json.dumps([INSTRUCTIONS, payload, translation_schema(targets)],
                                            ensure_ascii=False).encode('utf-8'))
                 if len(targets) > LONG_OCR_MAX_CUES or estimated > LONG_OCR_INPUT_BUDGET:
@@ -115,27 +143,37 @@ class PersonalVideoManager:
                     await self._translate_long_group(service, job, rows, pending[:middle], context, ready, stage)
                     await self._translate_long_group(service, job, rows, pending[middle:], context, ready, stage)
                     return
-                delay = max(self.next_gemini_request - time.monotonic(),
-                            self.waits.get('gemini', 0) - time.time(), 0.)
+                delay = self._gemini_delay()
                 if delay > LONG_OCR_MAX_RETRY_WAIT:
-                    raise TranslationError(self.wait_reasons.get('gemini', 'provider_cooldown'),
-                        'Gemini yêu cầu chờ trước khi tiếp tục. Đã lưu tiến độ.',
+                    raise TranslationError('provider_cooldown',
+                        f'Gemini yêu cầu chờ {math.ceil(delay)} giây. Đã lưu tiến độ.',
                         retry_after_ms=math.ceil(delay*1000))
                 if delay:
                     await asyncio.sleep(delay)
+                    continue
                 await ready(stage)
                 async with self.resources.permit('video'):
-                    self.next_gemini_request = time.monotonic() + LONG_OCR_REQUEST_INTERVAL
-                    job['progress']['ai_calls'] += 1
+                    if self._gemini_delay() > 0:
+                        continue
+                    sent_at = time.monotonic()
                     try:
-                        accepted, usage = await self._request('gemini', targets, source, context)
+                        accepted, usage = await self._request('gemini', targets, source, dialogue)
+                    except LocalCooldown:
+                        continue
                     except TranslationError as error:
-                        if (attempt + 1 == LONG_OCR_ATTEMPTS or error.code not in
+                        attempt += 1
+                        job['progress']['ai_calls'] += 1
+                        self.next_gemini_request = sent_at + LONG_OCR_REQUEST_INTERVAL
+                        if (attempt == LONG_OCR_ATTEMPTS or error.code not in
                                 {'quota_exceeded', 'video_gemini_overloaded', 'provider_unavailable'}):
                             raise
                         self.next_gemini_request = max(self.next_gemini_request,
-                            time.monotonic() + (error.retry_after_ms / 1000 if error.retry_after_ms else 2 ** attempt))
+                            time.monotonic() + (error.retry_after_ms / 1000 if error.retry_after_ms else 2 ** (attempt-1)))
                         continue
+                    else:
+                        attempt += 1
+                        job['progress']['ai_calls'] += 1
+                        self.next_gemini_request = sent_at + LONG_OCR_REQUEST_INTERVAL
                 for row in pending:
                     text = accepted.get(row['id'])
                     if isinstance(text, str) and 0 < len(text.strip()) <= 8000:
@@ -283,12 +321,14 @@ class PersonalVideoRuntime:
             pts, observation, jpeg = await preview_ocr(self.service._path(ident)/job['input'],
                 self.service.tools, self.service._metadata(job), roi, timestamp_ms, recognizer)
             job['options']['roi'] = roi
-            job['ocr_preview_checked'] = True
+            job['ocr_preview_checked'] = bool(observation.text.strip())
+            job['ocr_preview_at'] = timestamp_ms
+            job['ocr_preview_id'] = secrets.token_hex(16)
             await self.service._save(job)
-            return dict(timestamp_ms=pts, text=observation.text, confidence=observation.confidence, jpeg=jpeg)
+            return dict(preview_id=job['ocr_preview_id'], timestamp_ms=pts, text=observation.text, confidence=observation.confidence, jpeg=jpeg)
 
     async def _start_job(self, job):
-        if job.get('long_ocr') and not job.get('ocr_preview_checked'):
+        if job.get('long_ocr') and job['status'] == 'imported' and not job.get('ocr_preview_checked'):
             raise VideoMediaError('ocr_preview_required', 'Thử OCR tại một cảnh có chữ trước khi quét.')
         await self.prepare(job)
         await self.service.start(job['id'], job['options'])
@@ -334,7 +374,7 @@ class PersonalVideoRuntime:
             if self.active_id == ident:
                 self.active_id = None
 
-    async def resume(self, ident):
+    async def resume(self, ident, preview_id=None, confirm_blank=False):
         async with self.lock:
             self.require_idle()
             job = self.service._job(ident)
@@ -342,6 +382,11 @@ class PersonalVideoRuntime:
             if job['status'] == 'completed' and all(kind in outputs and
                     (self.service._path(ident)/outputs[kind]).is_file() for kind in ('srt',)):
                 return  # A completed film must not consume AI or render space again.
+            if job.get('long_ocr') and job['status'] == 'imported':
+                if not preview_id or preview_id != job.get('ocr_preview_id'):
+                    raise VideoMediaError('ocr_preview_required', 'Thử lại đúng vùng chữ và mốc đang chọn.')
+                if confirm_blank:
+                    job['ocr_preview_checked'] = True
             await self._start_job(job)
 
     async def render_mp4(self, ident):
@@ -523,8 +568,8 @@ def personal_video_app(runtime, static_path):
         return await runtime.check_ocr(ident, data.get('timestamp_ms'), data.get('roi'))
 
     @app.post('/api/films/{ident}/resume', dependencies=[Depends(admin)])
-    async def resume(ident: str):
-        await runtime.resume(ident)
+    async def resume(ident: str, preview_id: str = '', confirm_blank: bool = False):
+        await runtime.resume(ident, preview_id, confirm_blank)
         return dict(ok=True)
 
     @app.post('/api/films/{ident}/pause', dependencies=[Depends(admin)])

@@ -442,7 +442,12 @@ class VideoJobService:
                         await self._write_timeline(job,saved)
                         if draft and len(saved) >= next_draft:
                             if pending is not None:
+                                wait_started = time.perf_counter()
                                 await pending
+                                if long_ocr:
+                                    progress_data = job['progress']
+                                    progress_data['ocr_wait_translation_s'] = (
+                                        progress_data.get('ocr_wait_translation_s', 0.) + time.perf_counter() - wait_started)
                             if overlap:
                                 pending = start_draft()
                             else:

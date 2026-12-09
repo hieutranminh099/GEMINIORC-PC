@@ -10,7 +10,9 @@ import sys
 import tempfile
 import time
 
-from evaluate_ocr_ab import Cue, score
+from collections import namedtuple
+
+Cue = namedtuple("Cue", "start_ms end_ms text")
 
 ROI = (.12, .60, .88, .98)
 TOLERANCE_MS = 40
@@ -46,6 +48,7 @@ def render_fixture(ffmpeg, directory, font):
 
 async def measure(video, dense, tools):
     from app import video_ocr
+    from evaluate_ocr_ab import score
 
     original = video_ocr.iter_video_frames
     metrics = dict(ocr_calls=0, ocr_s=0., frames=0, decode_crop_wait_s=0.)
@@ -146,7 +149,7 @@ async def measure_pipeline(video, dense, tools):
                 else:
                     runtime.service._job(ident)['options']['roi'] = ROI
                 scanning = time.perf_counter()
-                (await api.post(f'/api/films/{ident}/resume')).raise_for_status()
+                (await api.post(f'/api/films/{ident}/resume', params={'preview_id': preview.json()['preview_id']} if dense else {})).raise_for_status()
                 await asyncio.wait_for(runtime.runner, 60)
                 times['complete_s'] = time.perf_counter() - scanning
                 job = runtime.service._job(ident)
@@ -169,15 +172,22 @@ def main():
     parser.add_argument('--source', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--dense', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.source:
-        sys.path.insert(0, str(args.source.resolve() / 'windows-server'))
+    source = (args.source or Path(__file__).resolve().parents[1]).resolve()
+    sys.path.insert(0, str(source / 'windows-server'))
     from app.video_media import discover_tools
 
     tools = discover_tools()
     if not tools:
         parser.error('FFmpeg and ffprobe are required')
     if args.worker:
-        print(json.dumps(asyncio.run(measure(args.worker, args.dense, tools)), ensure_ascii=True))
+        from app import video_ocr
+        module = Path(video_ocr.__file__).resolve()
+        if module != source / 'windows-server/app/video_ocr.py':
+            raise RuntimeError(f'Unexpected OCR module {module}')
+        result = asyncio.run(measure(args.worker, args.dense, tools))
+        result.update(module=str(module), sha=subprocess.check_output(
+            ['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip())
+        print(json.dumps(result, ensure_ascii=True))
         return
     if not args.baseline or not args.font:
         parser.error('--baseline and --font are required')

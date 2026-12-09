@@ -22,6 +22,14 @@ async def test_long_film_resume_partial_quota_context_and_export(tmp_path, monke
     duration = 75 * 60 * 1000
     cue_count = 600
     interval = duration // cue_count
+    real_sleep = asyncio.sleep
+    early_wakes = []
+    async def early_sleep(delay):
+        if 0 < delay <= .016 and len(early_wakes) < 5:
+            early_wakes.append(delay)
+            return await real_sleep(0)
+        await real_sleep(delay)
+    monkeypatch.setattr(asyncio, 'sleep', early_sleep)
     requests, starts = [], []
     first = asyncio.Event()
     gate = asyncio.Event()
@@ -49,7 +57,7 @@ async def test_long_film_resume_partial_quota_context_and_export(tmp_path, monke
         return []
 
     async def preview(*args):
-        return 400, video_ocr.OcrObservation('走吧', .98), 'fixture'
+        return 400, video_ocr.OcrObservation('走吧' if args[4] == 400 else '', .98), 'fixture'
 
     class FakeGemini(FakePlan):
         async def translate_rows(self, targets, source, dialogue, model):
@@ -69,6 +77,7 @@ async def test_long_film_resume_partial_quota_context_and_export(tmp_path, monke
                     return {first_saved: 'Đi thôi'}, {}
                 if len(requests) == 2:
                     assert ids == ['ocr-000002']
+                    assert any(ref.get('vi') == 'Đi thôi' and ref['text'] for ref in dialogue['context'])
                     retries += 1
                     raise TranslationError('quota_exceeded', '429 giả lập', retry_after_ms=15)
                 if len(requests) == 3:
@@ -103,13 +112,19 @@ async def test_long_film_resume_partial_quota_context_and_export(tmp_path, monke
             assert job['status'] == 'imported'
             endpoint = f'/api/films/{ident}'
             assert (await api.post(endpoint + '/resume')).json()['code'] == 'ocr_preview_required'
+            empty = (await api.post(endpoint + '/ocr-preview', json=dict(timestamp_ms=100, roi=[0, .5, 1, 1]))).json()
+            assert empty['jpeg'] and not empty['text']
+            assert (await api.post(endpoint + '/resume', params={'preview_id':empty['preview_id']})).status_code == 400
             result = await api.post(endpoint + '/ocr-preview', json=dict(timestamp_ms=400, roi=[0, .5, 1, 1]))
             assert result.json()['text'] == '走吧'
-            (await api.post(endpoint + '/resume')).raise_for_status()
+            assert (await api.post(endpoint + '/resume', params={'preview_id':empty['preview_id'],
+                'confirm_blank':True})).status_code == 400
+            (await api.post(endpoint + '/resume', params={'preview_id':result.json()['preview_id']})).raise_for_status()
             await asyncio.wait_for(first.wait(), 5)
             first_time = time.perf_counter() - started
             await asyncio.sleep(.03)
-            assert peak == 1 and retries == 1
+            assert peak == 1 and retries == 1 and early_wakes
+            assert job['progress']['ai_calls'] == len(requests) - 1  # one request still in flight
             assert job['progress']['segments'] == 12
             (await api.post(endpoint + '/pause')).raise_for_status()
             saved = runtime.service._read_timeline(ident)
