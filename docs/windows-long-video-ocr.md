@@ -13,24 +13,26 @@ Thẻ phim hiển thị tiến độ quét và số câu đã dịch. **Tạm d�
 
 ## Đo đối chiếu
 
-Đo ba cặp trên cùng máy Linux, Python 3.12, RapidOCR CPU, cùng phông Noto Sans CJK và cùng clip dọc VFR tổng hợp 3,2 giây. Dung sai đặt trước là 40 ms cho mỗi mốc. Worker xác minh đường dẫn thực của module OCR trong checkout được chỉ định và in SHA. Bản main là `dcec1a7` và bản đo của PR là `6ea7e3c`. Bảng dùng trung vị của từng chỉ số. Độ trễ Gemini giả lập là 100 ms mỗi lượt.
+Đo ba cặp trên cùng máy Linux, Python 3.12, RapidOCR CPU, cùng phông Noto Sans CJK và cùng clip dọc VFR tổng hợp 3,2 giây. Dung sai đặt trước là 40 ms cho mỗi mốc. Worker xác minh đường dẫn thực của module OCR trong checkout được chỉ định và in SHA. Bản main là `dcec1a7` và bản đo của PR là `98dbaba`. Bảng dùng trung vị của từng chỉ số. Độ trễ Gemini giả lập là 100 ms mỗi lượt.
 
 | Chỉ số | main | PR |
 |---|---:|---:|
-| Quét OCR, chưa tính nạp model | 1,882 s | 1,770 s |
-| Trong RapidOCR | 1,707 s | 1,510 s |
-| Chờ FFmpeg và nhận ảnh ROI | 0,071 s | 0,182 s |
+| Quét OCR, chưa tính nạp model | 1,800 s | 2,043 s |
+| Trong RapidOCR | 1,655 s | 1,790 s |
+| Chờ FFmpeg và nhận ảnh ROI | 0,070 s | 0,187 s |
 | Dữ liệu ảnh qua pipe | 1.937.754 byte | 38.158.848 byte |
 | Khung được kiểm tra / lượt RapidOCR | 13 / 5 | 256 / 5 |
-| Ghi timeline trong luồng ứng dụng | 4,47 ms | 4,30 ms |
+| Ghi timeline trong luồng ứng dụng | 0,004 s | 0,006 s |
 | OCR chờ tác vụ dịch tại ngưỡng bàn giao hoặc cuối lượt quét | 0 | 0,002 ms |
-| Có checkpoint dịch đầu tiên | 2,165 s | 1,857 s |
-| Hoàn tất SRT | 2,178 s | 2,869 s |
+| Có checkpoint dịch đầu tiên | 2,089 s | 1,847 s |
+| Hoàn tất SRT | 2,100 s | 2,886 s |
 | Yêu cầu Gemini giả lập | 1 | 2 |
 | Câu đúng / thiếu / thừa / sai nội dung | 5 / 1 / 0 / 0 | 6 / 0 / 0 / 0 |
 | Sai số tuyệt đối trung bình đầu / cuối | 124 / 138 ms | 0 / 0 ms |
 
-PR quét nhanh hơn khoảng 6% và xuất SRT chậm hơn khoảng 32% trên clip này. Thời gian quét theo thứ tự ba lượt là 1,882 / 1,987 / 1,856 giây trên main và 1,770 / 1,912 / 1,702 giây trên PR. PR gửi hai yêu cầu cách nhau ít nhất một giây. Mục tiêu giảm 20% thời gian OCR còn chưa đạt. Ca 75 phút dùng timeline và Gemini mô phỏng để kiểm tra checkpoint, retry, hàng đợi và xuất SRT. Thời gian xử lý phim dài thật cần đo riêng.
+Thời gian quét từng lượt trên main là 1,800 / 1,677 / 1,959 giây và trên PR là 2,076 / 1,818 / 2,043 giây. PR dùng hai yêu cầu Gemini cách nhau ít nhất một giây. Mục tiêu giảm 20% thời gian OCR cần được kiểm tra trên laptop Windows. Ca 75 phút dùng timeline mô phỏng để kiểm tra checkpoint, retry, hàng đợi và xuất SRT.
+
+Trên clip testsrc2 nền chuyển động 2 giây, trước khi lọc các vùng nền có điểm OCR thấp, 24 khung tạo ra 24 đoạn lẫn chữ nhiễu. Sau sửa, hai câu đúng nằm tại 0–1.000 ms và 1.000–2.000 ms. RapidOCR vẫn chạy cả 24 lượt và mất 59,69 giây trên CPU thử nghiệm. Với vùng chữ có nền thay đổi liên tục, nhận dạng từng khung là điểm nghẽn.
 
 ## Chạy lại
 
