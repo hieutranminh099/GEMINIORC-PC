@@ -221,3 +221,58 @@ async def test_split_keeps_adjacent_speaker_and_translation(tmp_path, monkeypatc
             rows, rows, dict(turn_order=['mother','child']), lambda _:asyncio.sleep(0), 'translating')
     finally:
         await runtime.close()
+
+
+async def test_quota_deadline_with_early_clock_and_delayed_permit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    now = 100.
+    sends, sleeps = [], []
+    class Gemini(FakePlan):
+        async def translate_rows(self, targets, source, dialogue, model):
+            sends.append(now)
+            if len(sends) == 1:
+                raise TranslationError('quota_exceeded', '429', retry_after_ms=1000)
+            return {'one': 'Xong'}, {}
+    runtime = PersonalVideoRuntime(tmp_path, client=FakePlan(), gemini=Gemini())
+    class Service:
+        async def _write_timeline(self, job, rows):
+            pass
+    async def sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds / 2 if len(sleeps) == 1 else seconds
+    async def ready(stage):
+        if now == 101.:
+            runtime.manager.waits['gemini'] = 101.25
+    monkeypatch.setattr(personal_video, 'time', SimpleNamespace(time=lambda:now, monotonic=lambda:now))
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+    job = dict(options={'source':'zh'}, progress={'ai_calls':0})
+    rows = [dict(id='one',text='好')]
+    try:
+        await runtime.manager._translate_long_group(Service(), job, rows, rows, {}, ready, 'translating')
+        assert sleeps == [1., .5, .25]
+        assert sends == [100., 101.25] and job['progress']['ai_calls'] == 2
+    finally:
+        await runtime.close()
+
+
+async def test_read_failure_keeps_last_closed_cue_checkpoint(monkeypatch):
+    from app.video_media import VideoMediaError
+    async def probe(*args, **kwargs):
+        return VideoMetadata(5000, 2, 2, 25, (), 100, 'mp4')
+    async def frames(*args, **kwargs):
+        for pts, value in [(0, 1), (2000, 2), (2200, 3)]:
+            yield video_ocr.VideoFrame(pts, 2, 2, bytes(range(value,value+12)))
+    def recognize(frame):
+        if frame.timestamp_ms == 2200:
+            raise OSError('fixture read failure')
+        return video_ocr.OcrObservation('前' if frame.timestamp_ms == 0 else '后', .99)
+    saved = []
+    async def checkpoint(rows, cursor):
+        saved.append((rows, cursor))
+    monkeypatch.setattr(video_ocr, 'probe_video', probe)
+    monkeypatch.setattr(video_ocr, 'iter_video_frames', frames)
+    with pytest.raises(VideoMediaError, match='2200 ms') as failure:
+        await video_ocr.ocr_video('fixture', None, recognizer=recognize, sample_ms=0, checkpoint=checkpoint)
+    assert failure.value.code == 'ocr_frame_failed'
+    assert len(saved) == 1 and saved[0][1] == 2000 and saved[0][0][0]['text'] == '前'
