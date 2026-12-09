@@ -6,3 +6,5 @@ textarea {display:block; width:100%; max-width:36rem}
 #selection li {margin:.5rem 0}
 #selection button {margin-left:.5rem}
 [hidden] {display:none!important}
+
+.ocr-crop{display:block;max-width:100%;margin:.5rem 0}.ocr-crop[hidden]{display:none}

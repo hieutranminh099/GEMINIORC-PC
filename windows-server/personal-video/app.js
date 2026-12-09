@@ -35,13 +35,82 @@ async function play(job) {
  if(generation!==playbackGeneration)return;
  player.play().catch(()=>{if(generation===playbackGeneration)$('play-status').textContent='Nhấn phát. Nếu trình duyệt không đọc được định dạng này, hãy tải SRT hoặc chọn xuất MP4.';});
 }
+const ocrReviews=new Map();
+function ocrControls(job){
+ const config=ocrReviews.get(job.id)??{roi:job.options.roi.slice(), time:0, message:''};
+ ocrReviews.set(job.id,config);
+ const box=element('fieldset');box.className='ocr-preview';
+ box.append(element('legend','Thử OCR tại cảnh có chữ'));
+ const timeLabel=element('label','Mốc thử (giây)');
+ const time=element('input');time.type='number';time.min=0;time.step=.001;
+ time.value=config.time;time.oninput=()=>{config.time=time.value;};timeLabel.append(time);box.append(timeLabel);
+ if(playingId===job.id){
+  const useTime=element('button','Dùng mốc đang xem','secondary');
+  useTime.onclick=()=>{time.value=$('player').currentTime.toFixed(3);config.time=time.value;};box.append(useTime);
+ }
+ const options=element('div',undefined,'options');
+ for(const [i,name] of ['Trái','Trên','Phải','Dưới'].entries()){
+  const label=element('label',name+' (0–1)'),input=element('input');
+  input.type='number';input.min=0;input.max=1;input.step=.01;input.value=config.roi[i];
+  input.oninput=()=>{config.roi[i]=input.value;config.dirty=true;
+   const start=box.parentElement.querySelector('.ocr-start');if(start)start.disabled=true;};label.append(input);options.append(label);
+ }
+ box.append(options);
+ const result=element('p',config.message);result.setAttribute('role','status');
+ const image=element('img');image.alt='Vùng ảnh dùng để thử OCR';image.className='ocr-crop';
+ if(config.jpeg)image.src='data:image/jpeg;base64,'+config.jpeg;else image.hidden=true;
+ const test=element('button','Thử OCR','secondary');test.disabled=current.busy||Boolean(config.testing);
+ test.onclick=async()=>{
+  test.disabled=true;config.testing=true;
+  config.message=result.textContent='Đang đọc khung hình…';
+  try{
+   const data=await api('/api/films/'+job.id+'/ocr-preview',{method:'POST',
+    body:JSON.stringify({timestamp_ms:time.value===''?null:Math.round(Number(time.value)*1000),
+     roi:config.roi.map(v=>v===''?null:Number(v))})});
+   config.message=result.textContent=data.text?data.text+' · '+(data.timestamp_ms/1000).toFixed(3)+' giây':
+    'Chưa đọc được chữ. Kiểm tra vùng và mốc đang chọn.';
+   config.jpeg=data.jpeg;config.dirty=false;config.testing=false;await refresh();
+  }catch(e){config.message=result.textContent=e.message;}
+  finally{test.disabled=false;config.testing=false;}
+ };
+ box.append(test,result,image);return box;
+}
+function reviewList(job){
+ const details=element('details');
+ details.append(element('summary',`Câu OCR cần rà soát (${job.progress.ocr_review})`));
+ const list=element('ol'), more=element('button','Xem thêm','secondary');
+ let offset=0;
+ more.onclick=async()=>{
+  more.disabled=true;
+  try{
+   const data=await api(`/api/films/${job.id}/ocr-review?offset=${offset}`);
+   for(const row of data.rows)list.append(element('li',`${(row.timestamp_ms/1000).toFixed(3)} giây · ${row.text}`));
+   offset+=data.rows.length;more.hidden=offset>=data.total;
+  }catch(e){notice(e.message);}finally{more.disabled=false;}
+ };
+ details.ontoggle=()=>{if(details.open&&!offset&&!more.disabled)more.click();};
+ details.className='ocr-review-list';
+ details.append(list,more);return details;
+}
 function renderJobs(jobs){
+ const openReviews=new Map([...$('jobs').querySelectorAll('.ocr-review-list[open]')].map(el=>[el.dataset.job,el]));
+ if(document.activeElement?.closest('.ocr-preview')?.matches(':focus-within') &&
+    document.activeElement.matches('input'))return;
  $('jobs').replaceChildren();if(!jobs.length){$('jobs').append(element('p','Phim và kết quả sẽ xuất hiện ở đây.','empty'));return;}
  for(const job of jobs){
   const card=element('article',undefined,'job');card.append(element('h3',job.name));
   card.append(element('p',stages[job.status]||'Đang xử lý'));
   const p=job.progress||{};if(p.segments)card.append(element('p',`Đã dịch ${p.translated||0}/${p.segments} câu`));
-  const progress=element('progress');progress.max=100;progress.value=Number(p.percent)||0;progress.setAttribute('aria-label','Tiến độ công đoạn');card.append(progress);
+  const progress=element('progress');progress.max=100;
+  const scanning=job.long_ocr&&!job.extraction_complete;
+  progress.value=Number(scanning?p.ocr_percent:p.percent)||0;
+  progress.setAttribute('aria-label',scanning?'Tiến độ OCR':'Tiến độ công đoạn');
+  if(scanning)card.append(element('span',`OCR ${progress.value}%`));
+  card.append(progress);
+  if(job.long_ocr&&job.status==='imported')card.append(ocrControls(job));
+  if(p.ocr_review){
+   const review=openReviews.get(job.id)||reviewList(job);review.dataset.job=job.id;card.append(review);
+  }
   if(job.early_drafts && !job.extraction_complete && p.translated)
    card.append(element('p','Phụ đề nháp đang cập nhật khi quét phim.'));
   if(job.error)card.append(element('p',job.error,'error'));
@@ -57,8 +126,9 @@ function renderJobs(jobs){
   }
   const active=current.busy&&current.active_id===job.id;
   if(active||['ready','imported','failed','interrupted','cancelled'].includes(job.status)){
-   const action=active?'pause':'resume',button=element('button',active?'Tạm dừng':'Tiếp tục','secondary');
-   button.disabled=uploading||(!active&&(current.busy||(job.active_provider==='gemini'?!current.gemini_ready:!current.account.plan_enabled)));
+   const action=active?'pause':'resume',button=element('button',active?'Tạm dừng':job.long_ocr&&job.status==='imported'?'Bắt đầu quét':'Tiếp tục','secondary');
+   if(!active&&job.long_ocr&&job.status==='imported')button.classList.add('ocr-start');
+   button.disabled=uploading||(!active&&job.long_ocr&&(!job.ocr_preview_checked||ocrReviews.get(job.id)?.dirty))||(!active&&(current.busy||(job.active_provider==='gemini'?!current.gemini_ready:!current.account.plan_enabled)));
    button.onclick=async()=>{button.disabled=true;try{await api(`/api/films/${encodeURIComponent(job.id)}/${action}`,{method:'POST'});notice('');await refresh();}catch(e){notice(e.message);button.disabled=false;}};actions.append(button);
   }
   card.append(actions);$('jobs').append(card);
@@ -103,12 +173,15 @@ $('logout').onclick=async()=>{try{const result=await api('/api/account/logout',{
 $('model').onchange=async()=>{try{await api('/api/account/model',{method:'POST',body:JSON.stringify({model:$('model').value})});await refresh();}catch(e){notice(e.message);}};
 function updateControls(){
  if(!current)return;
- const gemini=$('provider').value==='gemini', locked=current.busy||uploading;
+ const longOcr=$('provider').value==='long-ocr', gemini=longOcr||$('provider').value==='gemini', locked=current.busy||uploading;
  $('gemini-options').hidden=!gemini;
+ $('fallback-option').hidden=longOcr;
  for(const id of ['provider','gemini-model','gemini-key','set-key','fallback','glossary','scene-notes'])$(id).disabled=locked;
- const enabled=gemini?current.gemini_ready&&$('gemini-model').value.trim()&&(!$('fallback').checked||current.account.plan_enabled):current.account.plan_enabled&&current.account.model;
+ const enabled=gemini?current.gemini_ready&&$('gemini-model').value.trim()&&(longOcr||!$('fallback').checked||current.account.plan_enabled):current.account.plan_enabled&&current.account.model;
  $('file').disabled=locked||!current.media_ready;
- $('translate').disabled=$('file').disabled||!enabled||!selectedFiles.length;
+ $('translate').disabled=$('file').disabled||!enabled||!selectedFiles.length||
+  (longOcr&&(selectedFiles.length!==1||$('source').value!=='zh'));
+ $('translate').textContent=longOcr?'Đưa phim vào để thử OCR':'Dịch video';
  $('drop').classList.toggle('disabled',$('file').disabled);
  $('scene-notes').disabled=locked||selectedFiles.length>1;
 }
@@ -144,7 +217,8 @@ async function sendFile(file,query,multiple){
 $('translate').onclick=async()=>{
  if($('translate').disabled)return;
  const files=selectedFiles.slice(), multiple=files.length>1, series=multiple?crypto.randomUUID():'';
- const query=new URLSearchParams({source:$('source').value,provider:$('provider').value,
+ const longOcr=$('provider').value==='long-ocr';
+ const query=new URLSearchParams({source:$('source').value,provider:longOcr?'gemini':$('provider').value,long_ocr:String(longOcr),
   auto_switch:String($('provider').value==='gemini'&&$('fallback').checked),gemini_model:$('gemini-model').value.trim(),enqueue:String(multiple),series});
  uploading=true;showSelection();notice('');$('upload-status').hidden=false;
  try{
@@ -157,7 +231,7 @@ $('translate').onclick=async()=>{
   if(multiple)await api('/api/films/'+first+'/resume',{method:'POST'});
  }catch(e){notice(e.message);}finally{uploading=false;$('file').value='';$('upload-status').hidden=true;showSelection();await refresh();}
 };
-$('provider').onchange=updateControls;$('fallback').onchange=updateControls;$('gemini-model').oninput=updateControls;
+$('source').onchange=updateControls;$('provider').onchange=updateControls;$('fallback').onchange=updateControls;$('gemini-model').oninput=updateControls;
 $('set-key').onclick=async()=>{try{await api('/api/gemini',{method:'POST',body:JSON.stringify({key:$('gemini-key').value})});
  $('gemini-key').value='';await refresh();notice('Đã nhận khóa Gemini cho phiên này.');}catch(e){notice(e.message);}};
 $('file').onchange=e=>selectFiles(e.target.files);

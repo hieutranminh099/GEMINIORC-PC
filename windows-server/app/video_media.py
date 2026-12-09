@@ -389,7 +389,7 @@ class SubtitleStyle:
 
 
 def validate_roi(roi):
-    if len(roi) != 4 or any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in roi):
+    if not isinstance(roi, (tuple, list)) or len(roi) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in roi):
         raise VideoMediaError('invalid_roi', 'Vùng phụ đề cần bốn tọa độ chuẩn hóa hữu hạn.')
     left, top, right, bottom = roi
     if not 0 <= left < right <= 1 or not 0 <= top < bottom <= 1 or right - left < .02 or bottom - top < .02:

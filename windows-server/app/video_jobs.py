@@ -217,6 +217,8 @@ class VideoJobService:
             await self._write_checkpoint(job, 'timeline.json', rows)
         job['total_segments']=len(rows)
         job['progress']['segments']=len(rows)
+        if job.get('long_ocr'):
+            job['progress']['ocr_review'] = sum(bool(row.get('review_required')) for row in rows)
         job['progress']['translated']=sum(bool(row.get('translation','').strip()) for row in rows)
         await self._save(job)
 
@@ -411,20 +413,23 @@ class VideoJobService:
                     if opts.source=='ko':
                         raise VideoMediaError('ocr_language_unavailable','OCR video tiếng Hàn chưa vượt kiểm tra chất lượng. Chọn Subtitle hoặc Speech; chưa gửi văn bản OCR lỗi tới Gemini.')
                     from .video_ocr import ocr_video, RapidOcrRecognizer
-                    recognizer=await asyncio.to_thread(self.recognizer_factory or (lambda language:RapidOcrRecognizer(language=language,model_roots=self.runtime_roots)),opts.source)
+                    long_ocr = job.get('long_ocr', False)
+                    recognizer = await asyncio.to_thread(self.recognizer_factory or (lambda language:
+                        RapidOcrRecognizer(language=language, model_roots=self.runtime_roots, dense=long_ocr)), opts.source)
                     draft = job.get('early_drafts', False)
                     saved = rows if draft else list(rows)
                     cursor = job.get('extraction_progress_ms', 0)
                     if draft:
                         # The atomic timeline may be newer than project.json after a crash.
                         cursor = max((r.get('ocr_resume_ms', 0) for r in saved), default=0)
-                    next_draft = 12 if len(saved) < 12 else len(saved) + 10
+                    first_draft, draft_stride = (4, 8) if long_ocr else (12, 10)
+                    next_draft = first_draft if len(saved) < first_draft else len(saved) + draft_stride
                     overlap = draft and job.get('overlap_drafts', False)
                     def start_draft():
                         # Freeze the request horizon, but commit to the live rows.
                         return asyncio.create_task(self.manager.translate_timeline(
                             self, job, saved, ready, draft=True, horizon=len(saved)))
-                    pending = start_draft() if overlap and len(saved) >= 12 else None
+                    pending = start_draft() if overlap and len(saved) >= first_draft else None
                     async def checkpoint(new_rows,pts):
                         nonlocal next_draft, pending
                         for row in new_rows:
@@ -442,21 +447,27 @@ class VideoJobService:
                                 pending = start_draft()
                             else:
                                 await self.manager.translate_timeline(self,job,saved,ready,draft=True)
-                            next_draft = len(saved) + 10
+                            next_draft = len(saved) + draft_stride
                     async def ocr_progress(value):
+                        if long_ocr:
+                            job['progress']['ocr_percent'] = round(100 * value, 1)
                         if pending is not None and pending.done():
                             await pending
                         if value < 1.:
                             job['ocr_last_frame_ms']=max(job.get('ocr_last_frame_ms',0),round(value*job['metadata']['duration_ms']))
                             job['ocr_frames_observed']=job.get('ocr_frames_observed',0)+1
                         await progress(value)
+                    scan_metrics = {}
+                    scan_options = {'sample_ms': 0, 'metrics': scan_metrics} if long_ocr else {}
                     try:
                         segments=await ocr_video(folder/job['input'],self.tools,recognizer=recognizer,roi=opts.roi,
                             language=opts.source,wait_ready=ready,cancel_event=self.cancel_event,progress=ocr_progress,
-                            start_ms=cursor,checkpoint=checkpoint,**({'verify_end': True} if draft else {}))
+                            start_ms=cursor,checkpoint=checkpoint,**({'verify_end': True} if draft else {}), **scan_options)
                         if pending is not None:
                             await pending
                     finally:
+                        if long_ocr:
+                            job['progress']['last_ocr_scan'] = scan_metrics
                         if pending is not None:
                             pending.cancel()
                             await asyncio.gather(pending, return_exceptions=True)

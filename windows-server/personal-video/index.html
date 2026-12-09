@@ -6,10 +6,10 @@
 <p class="intro">Chọn một phim hoặc nhiều tập. Xem video gốc cùng phụ đề Việt sau khi dịch.</p>
 <section class="account" aria-label="Kết nối AI"><div><strong id="account-name">Kết nối ChatGPT để bắt đầu</strong><p id="account-status">Đăng nhập lần đầu và cho phép app sử dụng gói ChatGPT của bạn.</p></div><div class="actions"><button id="login">Continue with ChatGPT</button><button id="grant" class="secondary" hidden>Cho phép dùng gói ChatGPT</button><a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">Quản lý mức sử dụng ↗</a><button id="logout" class="secondary" hidden>Ngắt kết nối</button></div></section>
 <div id="notice" role="status" hidden></div>
-<div class="options"><label>Dịch bằng<select id="provider"><option value="chatgpt">Gói ChatGPT của tôi</option><option value="gemini">Gemini API của tôi</option></select></label>
+<div class="options"><label>Dịch bằng<select id="provider"><option value="chatgpt">Gói ChatGPT của tôi</option><option value="gemini">Gemini API của tôi</option><option value="long-ocr">Video dài · OCR trên máy + Gemini</option></select></label>
 <div id="gemini-options" hidden><label>Model Gemini<input id="gemini-model" placeholder="Tên model của bạn"></label>
 <label>Khóa Gemini cho phiên này<input type="password" id="gemini-key" autocomplete="off"></label><button id="set-key" class="secondary">Dùng khóa cho phiên này</button>
-<label><input type="checkbox" id="fallback"> Tự chuyển sang ChatGPT khi Gemini quá tải</label><p>Gemini sử dụng hạn mức và cài đặt thanh toán của khóa bạn chọn.</p></div></div>
+<label id="fallback-option"><input type="checkbox" id="fallback"> Tự chuyển sang ChatGPT khi Gemini quá tải</label><p>Gemini sử dụng hạn mức và cài đặt thanh toán của khóa bạn chọn.</p></div></div>
 <label class="upload" id="drop"><span class="upload-icon">↑</span><strong>Chọn hoặc kéo phim vào đây</strong><span>MP4, MKV, MOV, WebM · một phim hoặc nhiều tập</span><input id="file" type="file" multiple accept="video/*,.mkv,.mp4,.mov,.webm,.avi,.m4v,.ts" disabled></label>
 <div id="selection" aria-live="polite"></div><button id="translate" disabled>Dịch video</button>
 <p class="privacy">OCR và mốc phụ đề ở máy. Nút Dịch video cho phép gửi chữ và ngữ cảnh thoại tới nhà cung cấp đã chọn. AI lưu bản nháp.</p>
