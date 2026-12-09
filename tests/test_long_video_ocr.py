@@ -124,7 +124,7 @@ async def test_long_film_resume_partial_quota_context_and_export(tmp_path, monke
             first_time = time.perf_counter() - started
             await asyncio.sleep(.03)
             assert peak == 1 and retries == 1 and early_wakes
-            assert job['progress']['ai_calls'] == len(requests) - 1  # one request still in flight
+            assert job['progress']['ai_calls'] == len(requests)
             assert job['progress']['segments'] == 12
             (await api.post(endpoint + '/pause')).raise_for_status()
             saved = runtime.service._read_timeline(ident)
@@ -196,3 +196,28 @@ def test_dense_ocr_preserves_single_frame_and_does_not_bridge_confirmed_blank():
     assert [(cue.start_ms, cue.end_ms, cue.text) for cue in cues] == [
         (0, 30, '我来了'), (45, 65, '你来了'), (120, 190, '我来了')]
     assert scan.review_ids == {cues[0].id, cues[1].id}
+
+
+async def test_split_keeps_adjacent_speaker_and_translation(tmp_path, monkeypatch):
+    monkeypatch.setattr(personal_video, 'LONG_OCR_MAX_CUES', 1)
+    monkeypatch.setattr(personal_video, 'LONG_OCR_REQUEST_INTERVAL', 0)
+    rows = [dict(id='mother', text='母亲：快走'), dict(id='child', text='知道了')]
+    class Gemini(FakePlan):
+        async def translate_rows(self, targets, source, dialogue, model):
+            key = targets[0]['id']
+            assert dialogue['turn_order'] == ['mother', 'child']
+            ref, = dialogue['context']
+            if key == 'child':
+                assert (ref['text'], ref['vi'], ref['approved']) == ('母亲：快走', 'Con đi đi', False)
+            else:
+                assert ref['id'] == 'child'
+            return {key: 'Con đi đi' if key == 'mother' else 'Con biết rồi'}, {}
+    class Service:
+        async def _write_timeline(self, job, rows):
+            pass
+    runtime = PersonalVideoRuntime(tmp_path, client=FakePlan(), gemini=Gemini())
+    try:
+        await runtime.manager._translate_long_group(Service(), dict(options={'source':'zh'}, progress={'ai_calls':0}),
+            rows, rows, dict(turn_order=['mother','child']), lambda _:asyncio.sleep(0), 'translating')
+    finally:
+        await runtime.close()

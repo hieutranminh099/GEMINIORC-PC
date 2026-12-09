@@ -325,7 +325,13 @@ async def ocr_video(path, tools: Toolchain, *, language='zh', recognizer=None,
                         observation = OcrObservation('', 0.)
                     else:
                         started = time.perf_counter()
-                        observation = await asyncio.to_thread(recognizer, frame)
+                        try:
+                            observation = await asyncio.to_thread(recognizer, frame)
+                        except VideoMediaError:
+                            raise
+                        except Exception as error:
+                            raise VideoMediaError('ocr_frame_failed',
+                                f'OCR không đọc được khung hình tại {frame.timestamp_ms} ms.') from error
                         if metrics is not None:
                             metrics['ocr_s'] += time.perf_counter() - started
                             metrics['ocr_calls'] += 1

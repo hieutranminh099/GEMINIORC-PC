@@ -51,7 +51,7 @@ async def measure(video, dense, tools):
     from evaluate_ocr_ab import score
 
     original = video_ocr.iter_video_frames
-    metrics = dict(ocr_calls=0, ocr_s=0., frames=0, decode_crop_wait_s=0.)
+    metrics = dict(ocr_calls=0, ocr_s=0., frames=0, decoded_roi_bytes=0, decode_crop_wait_s=0.)
     async def frames(*args, **kwargs):
         iterator = original(*args, **kwargs)
         try:
@@ -60,6 +60,7 @@ async def measure(video, dense, tools):
                 frame = await anext(iterator)
                 metrics['decode_crop_wait_s'] += time.perf_counter() - started
                 metrics['frames'] += 1
+                metrics['decoded_roi_bytes'] += len(frame.rgb)
                 yield frame
         except StopAsyncIteration:
             return
@@ -155,6 +156,7 @@ async def measure_pipeline(video, dense, tools):
                 job = runtime.service._job(ident)
                 assert job['status'] == 'completed', job.get('error')
                 times['mock_requests'] = backend.calls
+                times['ocr_wait_translation_s'] = job['progress'].get('ocr_wait_translation_s', 0.)
                 output = runtime.service._public(job)['outputs'][0]
                 srt = await api.get(output['url'])
                 srt.raise_for_status()

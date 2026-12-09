@@ -469,7 +469,12 @@ class VideoJobService:
                             language=opts.source,wait_ready=ready,cancel_event=self.cancel_event,progress=ocr_progress,
                             start_ms=cursor,checkpoint=checkpoint,**({'verify_end': True} if draft else {}), **scan_options)
                         if pending is not None:
+                            wait_started = time.perf_counter()
                             await pending
+                            if long_ocr:
+                                progress_data = job['progress']
+                                progress_data['ocr_wait_translation_s'] = (
+                                    progress_data.get('ocr_wait_translation_s', 0.) + time.perf_counter() - wait_started)
                     finally:
                         if long_ocr:
                             job['progress']['last_ocr_scan'] = scan_metrics

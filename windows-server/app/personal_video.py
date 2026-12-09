@@ -75,7 +75,7 @@ class PersonalVideoManager:
         if revision != self.revision:
             raise ChatGPTError('CHATGPT_CONNECTION_CHANGED', 'Kết nối thay đổi. Tiến độ được giữ để tiếp tục.')
 
-    async def _request(self, provider, targets, source, dialogue):
+    async def _request(self, provider, targets, source, dialogue, on_send=None):
         delay = self.waits.get(provider, 0)-time.time()
         if delay > 0:
             raise LocalCooldown(self.wait_reasons.get(provider, 'provider_cooldown'), f'{provider} đang chờ đến hạn gửi lại.',
@@ -84,6 +84,8 @@ class PersonalVideoManager:
             raise ChatGPTError('CHATGPT_PLAN_DISABLED', 'Hãy đăng nhập và cấp quyền dùng gói ChatGPT.')
         try:
             if provider == 'gemini':
+                if on_send:
+                    on_send()
                 return await self.gemini.translate_rows(targets, source, dialogue, self.gemini_model)
             if not self.client.models:
                 await self.client.list_models()
@@ -103,13 +105,20 @@ class PersonalVideoManager:
             delay = max(delay, blocked.retry_after_ms / 1000)
         return delay
 
-    async def _translate_long_group(self, service, job, rows, group, context, ready, stage):
+    async def _translate_long_group(self, service, job, rows, group, context, ready, stage, scene_rows=None):
+        scene_rows = group if scene_rows is None else scene_rows
         pending = [row for row in group if not row.get('translation', '').strip()
                    and row.get('quality') != 'user_approved']
         started = time.monotonic()
         split = False
         try:
             attempt = 0
+            def count_request():
+                nonlocal attempt
+                attempt += 1
+                job['progress']['ai_calls'] += 1
+                self.next_gemini_request = time.monotonic() + LONG_OCR_REQUEST_INTERVAL
+
             while attempt < LONG_OCR_ATTEMPTS:
                 if not pending:
                     return
@@ -124,8 +133,9 @@ class PersonalVideoManager:
                 for index, ident in enumerate(order):
                     if ident in target_ids:
                         neighbors.update(order[max(0,index-2):index+3])
-                for row in rows:
-                    if row['id'] in neighbors - target_ids:
+                neighbors -= target_ids
+                for row in scene_rows:
+                    if row['id'] in neighbors:
                         item = cue_text(row, 300)
                         if row.get('translation'):
                             item.update(vi=row['translation'][:300], approved=row.get('quality')=='user_approved')
@@ -133,15 +143,23 @@ class PersonalVideoManager:
                 dialogue = dict(context, context=[references[i] for i in order if i in references
                                                   and i in neighbors and i not in target_ids])
                 payload = dict(targets=targets, source_language=source, **dialogue)
-                estimated = len(json.dumps([INSTRUCTIONS, payload, translation_schema(targets)],
-                                           ensure_ascii=False).encode('utf-8'))
+                def estimate():
+                    return len(json.dumps([INSTRUCTIONS, payload, translation_schema(targets)],
+                                          ensure_ascii=False).encode('utf-8'))
+                estimated = estimate()
+                if len(pending) == 1 and estimated > LONG_OCR_INPUT_BUDGET:
+                    for ref in dialogue['context']:
+                        for key in ('text', 'vi'):
+                            if key in ref:
+                                ref[key] = ref[key][:80]
+                    estimated = estimate()
                 if len(targets) > LONG_OCR_MAX_CUES or estimated > LONG_OCR_INPUT_BUDGET:
                     if len(pending) == 1:
                         raise VideoMediaError('translation_budget', 'Một câu và ngữ cảnh vượt ngân sách dịch Gemini.')
                     split = True
                     middle = len(pending) // 2
-                    await self._translate_long_group(service, job, rows, pending[:middle], context, ready, stage)
-                    await self._translate_long_group(service, job, rows, pending[middle:], context, ready, stage)
+                    await self._translate_long_group(service, job, rows, pending[:middle], context, ready, stage, scene_rows)
+                    await self._translate_long_group(service, job, rows, pending[middle:], context, ready, stage, scene_rows)
                     return
                 delay = self._gemini_delay()
                 if delay > LONG_OCR_MAX_RETRY_WAIT:
@@ -155,25 +173,17 @@ class PersonalVideoManager:
                 async with self.resources.permit('video'):
                     if self._gemini_delay() > 0:
                         continue
-                    sent_at = time.monotonic()
                     try:
-                        accepted, usage = await self._request('gemini', targets, source, dialogue)
+                        accepted, usage = await self._request('gemini', targets, source, dialogue, on_send=count_request)
                     except LocalCooldown:
                         continue
                     except TranslationError as error:
-                        attempt += 1
-                        job['progress']['ai_calls'] += 1
-                        self.next_gemini_request = sent_at + LONG_OCR_REQUEST_INTERVAL
                         if (attempt == LONG_OCR_ATTEMPTS or error.code not in
                                 {'quota_exceeded', 'video_gemini_overloaded', 'provider_unavailable'}):
                             raise
                         self.next_gemini_request = max(self.next_gemini_request,
                             time.monotonic() + (error.retry_after_ms / 1000 if error.retry_after_ms else 2 ** (attempt-1)))
                         continue
-                    else:
-                        attempt += 1
-                        job['progress']['ai_calls'] += 1
-                        self.next_gemini_request = sent_at + LONG_OCR_REQUEST_INTERVAL
                 for row in pending:
                     text = accepted.get(row['id'])
                     if isinstance(text, str) and 0 < len(text.strip()) <= 8000:
