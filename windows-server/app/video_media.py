@@ -447,10 +447,10 @@ def export_ass(segments, *, width=1920, height=1080, style=None, bilingual=False
     return header + '\n'.join(rows) + '\n'
 
 
-async def preview_frame(path, tools: Toolchain, timestamp_ms=0, *, width=960, cancel_event=None, wait_ready=None) -> bytes:
+async def preview_frame(path, tools: Toolchain, timestamp_ms=0, *, width=960, metadata=None, cancel_event=None, wait_ready=None) -> bytes:
     if not isinstance(timestamp_ms, int) or timestamp_ms < 0 or not 64 <= width <= 1920:
         raise VideoMediaError('invalid_preview', 'Mốc thời gian hoặc độ rộng xem trước không hợp lệ.')
-    metadata = await probe_video(path, tools, cancel_event=cancel_event, wait_ready=wait_ready)
+    metadata = metadata or await probe_video(path, tools, cancel_event=cancel_event, wait_ready=wait_ready)
     if timestamp_ms >= metadata.duration_ms:
         raise VideoMediaError('invalid_preview', 'Mốc xem trước nằm ngoài thời lượng video.')
     return await run_tool([tools.ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',

@@ -43,7 +43,7 @@ def lock_directory(directory):
             yield True
 
 
-async def run_server(server, sock, base_url, access_url, no_browser, ready):
+async def run_server(server, sock, base_url, access_url, no_browser, ready, desktop=False):
     task = asyncio.create_task(server.serve(sockets=[sock]))
     while not server.started and not task.done():
         await asyncio.sleep(.05)
@@ -56,8 +56,12 @@ async def run_server(server, sock, base_url, access_url, no_browser, ready):
         server.should_exit = True
         await task
         raise
-    print(f'Gemini OCR đang chạy tại {base_url}. Nhấn Ctrl+C để dừng.', flush=True)
-    if not no_browser and not webbrowser.open(access_url):
+    if desktop:
+        # The desktop launcher reads this handshake through its private stdout pipe.
+        print(json.dumps(dict(url=access_url, owns_server=True)), flush=True)
+    else:
+        print(f'Gemini OCR đang chạy tại {base_url}. Nhấn Ctrl+C để dừng.', flush=True)
+    if not (no_browser or desktop) and not webbrowser.open(access_url):
         server.should_exit = True
         await task
         raise RuntimeError('Không mở được trình duyệt mặc định. Kiểm tra cài đặt rồi thử lại.')
@@ -74,6 +78,7 @@ def main():
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--check-installation', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--desktop', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('--port phải từ 0 đến 65535.')
@@ -91,10 +96,13 @@ def main():
         instance = directory / 'window.dpapi'
         with lock_directory(directory) as acquired:
             if not acquired:
-                if os.name == 'nt' and not (args.check or args.no_browser) and instance.is_file():
+                if os.name == 'nt' and not args.check and (args.desktop or not args.no_browser) and instance.is_file():
                     with suppress(OSError, ValueError, KeyError, RuntimeError):
                         saved = json.loads(unprotect_secret(instance.read_text(encoding='utf-8')))['url']
                         if re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/#access=[\w-]{43}', saved):
+                            if args.desktop:
+                                print(json.dumps(dict(url=saved, owns_server=False)), flush=True)
+                                return 0
                             if webbrowser.open(saved):
                                 return 0
                 raise RuntimeError('Thư mục dữ liệu đang được một phiên Gemini OCR khác sử dụng.')
@@ -129,7 +137,7 @@ def main():
                     finally:
                         temporary.unlink(missing_ok=True)
                 try:
-                    asyncio.run(run_server(server, sock, base, access, args.no_browser, ready))
+                    asyncio.run(run_server(server, sock, base, access, args.no_browser, ready, args.desktop))
                 finally:
                     if os.name == 'nt':
                         instance.unlink(missing_ok=True)

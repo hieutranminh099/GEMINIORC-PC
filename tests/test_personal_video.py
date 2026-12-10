@@ -166,6 +166,48 @@ async def test_loopback_api_requires_session_token_and_does_not_expose_credentia
         assert 'filename="film.vi.mp4"' in downloaded.headers['content-disposition']
 
 
+async def test_gemini_key_accepts_authorization_and_standard_formats(personal):
+    runtime = personal.runtime
+    static = Path(__file__).resolve().parents[1] / 'windows-server' / 'personal-video'
+    app = personal_video_app(runtime, static)
+    auth = {'Authorization': 'Bearer ' + runtime.admin_token}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+            base_url='http://127.0.0.1', headers=auth) as browser:
+        standard = 'AIza_synthetic_fixture'
+        authorization = 'AQ.synthetic_fixture_123'
+        for key in (standard, authorization):
+            response = await browser.post('/api/gemini', json={'key': f'  {key}\n'})
+            assert response.status_code == 200
+            assert runtime.gemini_key == key
+            assert key not in (await browser.get('/api/state')).text
+
+        for invalid in ('AQ.synthetic.with.extra.dots', 'AQ.synthetic\nfixture', None):
+            response = await browser.post('/api/gemini', json={'key': invalid})
+            assert response.status_code == 400
+            assert response.json()['code'] == 'invalid_key'
+            assert runtime.gemini_key == authorization
+
+        # CSP allows blob: for frame scrubbing and media playback
+        html_resp = await browser.get('/')
+        csp = html_resp.headers['content-security-policy']
+        assert "img-src 'self' data: blob:" in csp and "media-src 'self' blob:" in csp
+
+        # Key verification on save (verify=True)
+        async def ok_verify(model=''):
+            return True, f'Kiểm thử thành công: {model}'
+        runtime.gemini.verify_key = ok_verify
+        res_ok = await browser.post('/api/gemini', json={'key': standard, 'model': 'gemini-2.5-flash', 'verify': True})
+        assert res_ok.status_code == 200 and res_ok.json()['verified'] is True
+        assert (await browser.get('/api/state')).json()['gemini_verified'] is True
+
+        async def fail_verify(model=''):
+            return False, 'Khóa Gemini không hợp lệ.'
+        runtime.gemini.verify_key = fail_verify
+        res_fail = await browser.post('/api/gemini', json={'key': authorization, 'model': 'gemini-2.5-flash', 'verify': True})
+        assert res_fail.status_code == 200 and res_fail.json()['verified'] is False
+        assert (await browser.get('/api/state')).json()['gemini_verified'] is False
+
+
 async def test_busy_blocks_second_film_and_keeps_existing_job(personal):
     personal.plan.block = asyncio.Event()
     ident = await submit(personal.runtime)
@@ -220,8 +262,16 @@ async def test_pausing_an_old_film_cannot_cancel_another_active_film(personal):
     assert getattr(error.value, 'code') == 'video_not_active'
     assert personal.runtime.active_id == current and personal.runtime.busy
     assert not personal.runtime.runner.done()
+    # Active film cannot be deleted while running, but idle film can be deleted cleanly
+    with pytest.raises(Exception) as del_err:
+        await personal.runtime.delete_film(current)
+    assert getattr(del_err.value, 'code') == 'video_busy'
+    await personal.runtime.delete_film(old)
+    assert old not in personal.runtime.service.jobs
     await personal.runtime.pause(current)
     assert not personal.runtime.busy and personal.runtime.active_id is None
+    await personal.runtime.delete_film(current)
+    assert not personal.runtime.service.jobs
 
 
 async def test_gemini_to_chatgpt_partial_restart_preserves_context_and_edits(personal, monkeypatch):

@@ -48,3 +48,7 @@ tests/.runtime-packaged/
 
 # Codex settings for this machine are not shared source.
 .codex/
+/windows-desktop/bin/
+/windows-desktop/obj/
+google-oauth-desktop.json
+client_secret*.json

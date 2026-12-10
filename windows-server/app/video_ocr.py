@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
@@ -26,6 +26,7 @@ class OcrObservation:
     text: str
     confidence: float
     uncertain: bool = False
+    boxes: tuple[tuple[int, int, int, int], ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,8 @@ class RapidOcrRecognizer:
                 top = min(float(point[1]) for point in box)
                 bottom = max(float(point[1]) for point in box)
                 left = min(float(point[0]) for point in box)
-                lines.append((top, bottom, left, source_text, float(confidence)))
+                right = max(float(point[0]) for point in box)
+                lines.append((top, bottom, left, source_text, float(confidence), right))
         if not lines:
             return OcrObservation('', 0., uncertain=True)
         if self.dense:
@@ -103,7 +105,7 @@ class RapidOcrRecognizer:
             confident = [line for line in lines if line[4] >= .5]
             if confident and len(confident) != len(lines):
                 observed = _read_subtitle_boxes(confident, preserve_rows=True)
-                return OcrObservation(observed.text, observed.confidence, uncertain=True)
+                return OcrObservation(observed.text, observed.confidence, uncertain=True, boxes=observed.boxes)
         return _read_subtitle_boxes(lines, preserve_rows=self.dense)
 
 
@@ -129,8 +131,12 @@ def _read_subtitle_boxes(lines, *, preserve_rows=False):
     ordered_rows = [sorted(row, key=lambda b: (b[2], b[0], b[3])) for row in rows]
     ordered = [box for row in ordered_rows for box in row]
     separator = '\n' if preserve_rows else ' '
+    boxes = tuple(
+        (int(box[2]), int(box[0]), int(box[5]), int(box[1]))
+        for box in ordered if len(box) >= 6
+    )
     return OcrObservation(separator.join(' '.join(box[3] for box in row) for row in ordered_rows),
-                          sum(box[4] for box in ordered) / len(ordered))
+                          sum(box[4] for box in ordered) / len(ordered), boxes=boxes)
 
 
 def _identity(text):
@@ -278,15 +284,73 @@ async def iter_video_frames(path, tools: Toolchain, *, metadata=None, roi=(.05, 
         await asyncio.gather(stop_process(process), drain(process.stdout), drain(process.stderr))
 
 
+def _obs_same(a: OcrObservation, b: OcrObservation) -> bool:
+    at, bt = ' '.join(a.text.split()), ' '.join(b.text.split())
+    if not at and not bt:
+        return a.uncertain == b.uncertain
+    return at == bt
+
+
+def _glyphs_stable(anchor: VideoFrame, current: VideoFrame, boxes) -> bool:
+    """Check whether high-contrast subtitle strokes inside detected boxes stayed intact.
+
+    Operates per character-sized horizontal tile so a single-character change
+    immediately triggers OCR while moving backgrounds behind static text stay skipped.
+    """
+    if not boxes or anchor.width != current.width or anchor.height != current.height:
+        return False
+    try:
+        import numpy as np
+    except ImportError:
+        return False
+    a_img = np.frombuffer(anchor.rgb, dtype=np.uint8).reshape(anchor.height, anchor.width, 3)
+    c_img = np.frombuffer(current.rgb, dtype=np.uint8).reshape(current.height, current.width, 3)
+    for x0, y0, x1, y1 in boxes:
+        lx, rx = max(0, min(anchor.width, x0)), max(0, min(anchor.width, x1))
+        ty, by = max(0, min(anchor.height, y0)), max(0, min(anchor.height, y1))
+        w, h = rx - lx, by - ty
+        if w < 4 or h < 4:
+            return False
+        # Fast integer luma approximation inside the small text box only.
+        a_box = a_img[ty:by, lx:rx]
+        c_box = c_img[ty:by, lx:rx]
+        a_luma = (a_box[:, :, 0].astype(np.int16) * 77 + a_box[:, :, 1].astype(np.int16) * 150 + a_box[:, :, 2].astype(np.int16) * 29) >> 8
+        c_luma = (c_box[:, :, 0].astype(np.int16) * 77 + c_box[:, :, 1].astype(np.int16) * 150 + c_box[:, :, 2].astype(np.int16) * 29) >> 8
+        p08, p20, p80, p95 = np.percentile(a_luma, (8, 20, 80, 95))
+        if p95 - p20 >= 50:
+            thresh = max(p95 - 28, (p95 + p20) * .55)
+            fg = a_luma >= thresh
+        elif p80 - p08 >= 50:
+            thresh = min(p08 + 28, (p80 + p08) * .45)
+            fg = a_luma <= thresh
+        else:
+            return False
+        if int(fg.sum()) < 12:
+            return False
+        tile_w = max(8, h)
+        for sx in range(0, w, tile_w):
+            ex = min(w, sx + tile_w)
+            fg_t = fg[:, sx:ex]
+            count = int(fg_t.sum())
+            if count < 6:
+                continue
+            diff = np.abs(a_luma[:, sx:ex][fg_t] - c_luma[:, sx:ex][fg_t])
+            if float(diff.mean()) > 26. and float((diff > 38).mean()) > .24:
+                return False
+    return True
+
+
 async def ocr_video(path, tools: Toolchain, *, language='zh', recognizer=None,
                      roi=(.05, .65, .95, .98), sample_ms=250,
                      wait_ready=None, cancel_event=None, progress=None,
-                     checkpoint=None, start_ms=0, verify_end=False, metrics=None):
+                     checkpoint=None, start_ms=0, verify_end=False, metrics=None, scan_state=None):
     """OCR one ROI incrementally; callbacks may persist finished cues as checkpoints.
 
-    Identical ROI pixels reuse the last observation for up to one second. This
-    does not assume similar-looking subtitles are the same, and changes anywhere
-    inside the ROI trigger OCR at the next sample. Frames never accumulate in RAM.
+    Identical ROI pixels reuse the last observation. In dense mode with a
+    deterministic local recognizer, moving backgrounds use bounded coarse-to-fine
+    stepping with glyph-mask stability checks and binary transition search so
+    exact source PTS boundaries, 1-character changes, and short (~130 ms) cues
+    are preserved while avoiding redundant RapidOCR calls.
     """
     await _ready(wait_ready, cancel_event)
     metadata = await probe_video(path, tools, cancel_event=cancel_event, wait_ready=wait_ready)
@@ -303,68 +367,168 @@ async def ocr_video(path, tools: Toolchain, *, language='zh', recognizer=None,
         await checkpoint(checkpoint_rows(segments), timestamp)
         if metrics is not None:
             metrics['checkpoint_s'] += time.perf_counter() - started
-    last_hash, last_ocr, last_recognized_ms = None, OcrObservation('', 0.), -1000
     # A deterministic local recognizer may reuse identical cropped pixels, including a
     # repeated blank frame. Keep only digests and readings for this one scan.
-    readings = OrderedDict() if getattr(recognizer, 'cache_exact_frames', False) is True else None
+    cache_exact = getattr(recognizer, 'cache_exact_frames', False) is True
+    readings = OrderedDict() if cache_exact else None
     completed = 0
     last_seen = None
-    last_rgb = None
     last_checkpoint_ms = start_ms
-    frames = iter_video_frames(path, tools, metadata=metadata, roi=roi,
-            sample_ms=sample_ms, wait_ready=wait_ready, cancel_event=cancel_event, start_ms=start_ms, **({'decode_metrics': metrics} if metrics is not None else {}))
-    async with aclosing(frames):
-        async for frame in frames:
-            if frame.timestamp_ms < start_ms:
-                continue
-            await _ready(wait_ready, cancel_event)
-            last_seen = frame.timestamp_ms
-            if metrics is not None:
-                metrics['frames'] += 1
-            fingerprint = last_hash if frame.rgb == last_rgb else hashlib.blake2b(frame.rgb, digest_size=16).digest()
-            last_rgb = frame.rgb
-            if fingerprint != last_hash or frame.timestamp_ms-last_recognized_ms >= 1000:
-                if readings is not None and fingerprint in readings:
-                    observation = readings[fingerprint]
-                    readings.move_to_end(fingerprint)
-                else:
-                    # A crop made of one RGB value contains no visible glyph.
-                    # Counting triplets avoids allocating a full comparison image.
-                    if dense and frame.rgb.count(frame.rgb[:3]) * 3 == len(frame.rgb):
-                        observation = OcrObservation('', 0.)
-                    else:
-                        started = time.perf_counter()
-                        try:
-                            observation = await asyncio.to_thread(recognizer, frame)
-                        except VideoMediaError:
-                            raise
-                        except Exception as error:
-                            raise VideoMediaError('ocr_frame_failed',
-                                f'OCR không đọc được khung hình tại {frame.timestamp_ms} ms.') from error
-                        if metrics is not None:
-                            metrics['ocr_s'] += time.perf_counter() - started
-                            metrics['ocr_calls'] += 1
-                    if readings is not None:
-                        readings[fingerprint] = observation
-                        if len(readings) > 64:
-                            readings.popitem(last=False)
-                if not isinstance(observation, OcrObservation):
-                    raise VideoMediaError('invalid_ocr_result', 'Bộ OCR trả dữ liệu không hợp lệ.')
-                last_hash, last_ocr, last_recognized_ms = fingerprint, observation, frame.timestamp_ms
-            else:
-                observation = last_ocr
-            accumulator.add(frame.timestamp_ms, observation)
-            unsaved = len(accumulator.segments) - completed
-            if checkpoint is not None and unsaved and (
-                    not dense or unsaved >= 8 or frame.timestamp_ms - last_checkpoint_ms >= 2000):
+
+    async def commit_observation(ts_ms: int, obs: OcrObservation):
+        nonlocal completed, last_checkpoint_ms
+        accumulator.add(ts_ms, obs)
+        safe_cursor = accumulator.current['start_ms'] if accumulator.current else ts_ms
+        unsaved = len(accumulator.segments) - completed
+        if scan_state is not None:
+            scan_state['safe_cursor_ms'] = max(scan_state.get('safe_cursor_ms', start_ms), safe_cursor)
+            scan_state['unsaved_rows'] = checkpoint_rows(accumulator.segments[completed:]) if unsaved else []
+        if checkpoint is not None:
+            if unsaved and (not dense or unsaved >= 8 or ts_ms - last_checkpoint_ms >= 2000):
                 # Resume at the first frame of an open cue, even if the write
                 # batches several earlier closures.
-                cursor = accumulator.current['start_ms'] if accumulator.current else frame.timestamp_ms
-                await persist(accumulator.segments[completed:], cursor)
+                await persist(accumulator.segments[completed:], safe_cursor)
                 completed = len(accumulator.segments)
-                last_checkpoint_ms = frame.timestamp_ms
-            if progress is not None:
-                await progress(min(1. - 1e-12, frame.timestamp_ms / metadata.duration_ms))
+                last_checkpoint_ms = ts_ms
+                if scan_state is not None:
+                    scan_state['unsaved_rows'] = []
+            elif dense and not unsaved and safe_cursor > last_checkpoint_ms and ts_ms - last_checkpoint_ms >= 2000:
+                # Advance resume cursor periodically even during long silent/blank stretches.
+                await persist([], safe_cursor)
+                last_checkpoint_ms = ts_ms
+
+    async def eval_frame(frame: VideoFrame) -> OcrObservation:
+        fingerprint = hashlib.blake2b(frame.rgb, digest_size=16).digest()
+        if readings is not None and fingerprint in readings:
+            observation = readings[fingerprint]
+            readings.move_to_end(fingerprint)
+        else:
+            # A crop made of one RGB value contains no visible glyph.
+            # Counting triplets avoids allocating a full comparison image.
+            if dense and frame.rgb.count(frame.rgb[:3]) * 3 == len(frame.rgb):
+                observation = OcrObservation('', 0.)
+            else:
+                started = time.perf_counter()
+                try:
+                    observation = await asyncio.to_thread(recognizer, frame)
+                except VideoMediaError:
+                    raise
+                except Exception as error:
+                    raise VideoMediaError('ocr_frame_failed',
+                        f'OCR không đọc được khung hình tại {frame.timestamp_ms} ms.') from error
+                if metrics is not None:
+                    metrics['ocr_s'] += time.perf_counter() - started
+                    metrics['ocr_calls'] += 1
+            if readings is not None:
+                readings[fingerprint] = observation
+                if len(readings) > 64:
+                    readings.popitem(last=False)
+        if not isinstance(observation, OcrObservation):
+            raise VideoMediaError('invalid_ocr_result', 'Bộ OCR trả dữ liệu không hợp lệ.')
+        return observation
+
+    frames = iter_video_frames(path, tools, metadata=metadata, roi=roi,
+            sample_ms=sample_ms, wait_ready=wait_ready, cancel_event=cancel_event, start_ms=start_ms, **({'decode_metrics': metrics} if metrics is not None else {}))
+
+    if dense and cache_exact:
+        anchor_frame = None
+        anchor_obs = None
+        buffer = []
+
+        async def flush_span(probe_obs: OcrObservation):
+            nonlocal anchor_frame, anchor_obs
+            if not buffer:
+                return
+            if _obs_same(anchor_obs, probe_obs):
+                for item in buffer[:-1]:
+                    await commit_observation(item.timestamp_ms, anchor_obs)
+                await commit_observation(buffer[-1].timestamp_ms, probe_obs)
+            else:
+                # Binary search for the exact first frame where the subtitle changed.
+                lo, hi = 0, len(buffer) - 1
+                obs_map = {hi: probe_obs}
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    mid_obs = await eval_frame(buffer[mid])
+                    obs_map[mid] = mid_obs
+                    if _obs_same(anchor_obs, mid_obs):
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                for item in buffer[:lo]:
+                    await commit_observation(item.timestamp_ms, anchor_obs)
+                first_new = obs_map[lo]
+                await commit_observation(buffer[lo].timestamp_ms, first_new)
+                if lo + 1 < len(buffer):
+                    if _obs_same(first_new, probe_obs):
+                        for item in buffer[lo + 1:-1]:
+                            await commit_observation(item.timestamp_ms, first_new)
+                        await commit_observation(buffer[-1].timestamp_ms, probe_obs)
+                    else:
+                        # A third transition occurred inside this short span; inspect each frame.
+                        for idx in range(lo + 1, len(buffer)):
+                            obs_i = obs_map[idx] if idx in obs_map else await eval_frame(buffer[idx])
+                            await commit_observation(buffer[idx].timestamp_ms, obs_i)
+            anchor_frame = buffer[-1]
+            anchor_obs = probe_obs
+            buffer.clear()
+
+        async with aclosing(frames):
+            async for frame in frames:
+                if frame.timestamp_ms < start_ms:
+                    continue
+                await _ready(wait_ready, cancel_event)
+                last_seen = frame.timestamp_ms
+                if metrics is not None:
+                    metrics['frames'] += 1
+                if anchor_frame is None:
+                    anchor_obs = await eval_frame(frame)
+                    anchor_frame = frame
+                    await commit_observation(frame.timestamp_ms, anchor_obs)
+                elif not buffer and frame.rgb == anchor_frame.rgb:
+                    # Pixel-identical ROI: zero-cost reuse.
+                    anchor_frame = frame
+                    await commit_observation(frame.timestamp_ms, anchor_obs)
+                else:
+                    buffer.append(frame)
+                    elapsed = frame.timestamp_ms - anchor_frame.timestamp_ms
+                    if len(buffer) >= 16:
+                        should_probe = True
+                    elif elapsed < 110:
+                        should_probe = False
+                    elif anchor_obs.text.strip() and anchor_obs.confidence >= .7 and anchor_obs.boxes:
+                        should_probe = elapsed >= 500 or not _glyphs_stable(anchor_frame, frame, anchor_obs.boxes)
+                    else:
+                        should_probe = True
+                    if should_probe:
+                        probe_obs = await eval_frame(frame)
+                        await flush_span(probe_obs)
+                if progress is not None:
+                    await progress(min(1. - 1e-12, frame.timestamp_ms / metadata.duration_ms))
+        if buffer:
+            probe_obs = await eval_frame(buffer[-1])
+            await flush_span(probe_obs)
+    else:
+        last_hash, last_ocr, last_recognized_ms = None, OcrObservation('', 0.), -1000
+        last_rgb = None
+        async with aclosing(frames):
+            async for frame in frames:
+                if frame.timestamp_ms < start_ms:
+                    continue
+                await _ready(wait_ready, cancel_event)
+                last_seen = frame.timestamp_ms
+                if metrics is not None:
+                    metrics['frames'] += 1
+                fingerprint = last_hash if frame.rgb == last_rgb else hashlib.blake2b(frame.rgb, digest_size=16).digest()
+                last_rgb = frame.rgb
+                if fingerprint != last_hash or frame.timestamp_ms-last_recognized_ms >= 1000:
+                    observation = await eval_frame(frame)
+                    last_hash, last_ocr, last_recognized_ms = fingerprint, observation, frame.timestamp_ms
+                else:
+                    observation = last_ocr
+                await commit_observation(frame.timestamp_ms, observation)
+                if progress is not None:
+                    await progress(min(1. - 1e-12, frame.timestamp_ms / metadata.duration_ms))
     if verify_end and start_ms < metadata.duration_ms and (
             last_seen is None or metadata.duration_ms-last_seen > 2000):
         # Do not extend an open cue to EOF or persist an unrecoverable EOF cursor.

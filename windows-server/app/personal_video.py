@@ -14,11 +14,14 @@ from types import SimpleNamespace
 from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .chatgpt_plan import ChatGPTError, ChatGPTPlanClient
+from .gemini_vault import GeminiKeyVault
+from .google_drive_sync import DriveSyncError, GoogleDriveSync
+from .movie_library import MovieLibrary, default_subtitle_style, normalize_subtitle_style
 from .provider import GeminiProvider, TranslationError
 from .video_dialogue import INSTRUCTIONS, cue_text, scenes, translation_schema, windows
 from .video_jobs import _atomic_json
@@ -26,7 +29,7 @@ from .resources import ResourceManager
 from .storage import Store
 from .translation_memory import TranslationMemoryManager
 from .video_jobs import MAX_VIDEO_BYTES, VideoJobService, VideoOptions
-from .video_media import VideoMediaError, discover_tools, validate_roi
+from .video_media import VideoMediaError, discover_tools, preview_frame, validate_roi
 
 
 LONG_OCR_MAX_CUES = 10
@@ -42,12 +45,15 @@ class LocalCooldown(TranslationError):
 
 class PersonalVideoManager:
     """Adapter to the established checkpoint/media runner, with an isolated store."""
-    def __init__(self, store, client, directory, gemini):
+    def __init__(self, store, client, directory, gemini, vault=None):
         self.store, self.client = store, client
         self.provider = self
         self.route = 'chatgpt'
         self.gemini = gemini
+        self.vault = vault
+        self.active_gemini_key = ''
         self.gemini_model = ''
+        self.gemini_verified = False
         self.directory = directory
         self.cooldown_file = directory/'provider-waits.json'
         saved = json.loads(self.cooldown_file.read_text('utf-8')) if self.cooldown_file.exists() else {}
@@ -84,9 +90,26 @@ class PersonalVideoManager:
             raise ChatGPTError('CHATGPT_PLAN_DISABLED', 'Hãy đăng nhập và cấp quyền dùng gói ChatGPT.')
         try:
             if provider == 'gemini':
+                slot, selected_key = (self.vault.next_key() if self.vault else (1, ''))
+                if selected_key:
+                    self.active_gemini_key = selected_key
                 if on_send:
                     on_send()
-                return await self.gemini.translate_rows(targets, source, dialogue, self.gemini_model)
+                try:
+                    result = await self.gemini.translate_rows(targets, source, dialogue, self.gemini_model)
+                except TranslationError as err:
+                    if self.vault and selected_key and err.code in {'quota_exceeded', 'video_gemini_overloaded'}:
+                        cd_s = (err.retry_after_ms / 1000) if err.retry_after_ms else 15.
+                        self.vault.record_cooldown(selected_key, cd_s)
+                        # If another key in the multi-key pool is immediately available, avoid blocking globally.
+                        if self.vault.min_cooldown_remaining() <= 0.:
+                            raise TranslationError(err.code, err.args[0], retry_after_ms=50) from None
+                    raise
+                if self.vault and selected_key:
+                    self.vault.clear_cooldown(selected_key)
+                    self.vault.set_verified(slot, True)
+                self.gemini_verified = True
+                return result
             if not self.client.models:
                 await self.client.list_models()
             return await self.client.translate_rows(targets, source, dialogue)
@@ -239,16 +262,23 @@ class PersonalVideoManager:
 
 
 class PersonalVideoRuntime:
-    def __init__(self, directory, *, client=None, gemini=None, media_roots=(), service_factory=VideoJobService):
+    def __init__(self, directory, *, client=None, gemini=None, media_roots=(), service_factory=VideoJobService, drive=None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.client = client or ChatGPTPlanClient(self.directory/'chatgpt')
         self.store = Store(self.directory/'project-store')
-        self.gemini_key = ''
-        self.gemini = gemini or GeminiProvider(lambda: self.gemini_key)
-        self.manager = PersonalVideoManager(self.store, self.client, self.directory, self.gemini)
+        self.vault = GeminiKeyVault(self.directory/'vault')
+        self._runtime_gemini_key = ''
+        def _resolve_key():
+            if hasattr(self, 'manager') and self.manager.active_gemini_key:
+                return self.manager.active_gemini_key
+            return self.gemini_key
+        self.gemini = gemini or GeminiProvider(_resolve_key)
+        self.manager = PersonalVideoManager(self.store, self.client, self.directory, self.gemini, vault=self.vault)
+        self.drive = drive or GoogleDriveSync(self.directory/'google-drive', app_root=Path(__file__).resolve().parents[2])
         self.service = service_factory(self.directory/'films', self.manager, tools=discover_tools(media_roots))
         self.service.runtime_roots = list(map(Path, media_roots)) + self.service.runtime_roots
+        self.movies = MovieLibrary(self.directory/'movie-library', tools=self.service.tools, drive=self.drive)
         self.admin_token = secrets.token_urlsafe(32)
         self.browser_token = secrets.token_urlsafe(32)
         self.port = 0
@@ -256,6 +286,20 @@ class PersonalVideoRuntime:
         self.active_id = None
         self.uploading = False
         self.lock = asyncio.Lock()
+
+    @property
+    def gemini_key(self):
+        return self._runtime_gemini_key or self.vault.primary_key()
+
+    @gemini_key.setter
+    def gemini_key(self, value):
+        self._runtime_gemini_key = ''
+        if hasattr(self, 'manager'):
+            self.manager.active_gemini_key = ''
+        if value:
+            self.vault.set_single_key(value, slot=1)
+        else:
+            self.vault.clear_all()
 
     @property
     def busy(self):
@@ -335,7 +379,16 @@ class PersonalVideoRuntime:
             job['ocr_preview_at'] = timestamp_ms
             job['ocr_preview_id'] = secrets.token_hex(16)
             await self.service._save(job)
-            return dict(preview_id=job['ocr_preview_id'], timestamp_ms=pts, text=observation.text, confidence=observation.confidence, jpeg=jpeg)
+            return dict(preview_id=job['ocr_preview_id'], timestamp_ms=pts, text=observation.text,
+                        confidence=observation.confidence, uncertain=bool(observation.uncertain), jpeg=jpeg)
+
+    async def get_frame_jpeg(self, ident, timestamp_ms):
+        job = self.service._job(ident)
+        metadata = self.service._metadata(job)
+        if type(timestamp_ms) is not int or timestamp_ms < 0:
+            raise VideoMediaError('invalid_preview_time', 'Mốc xem trước không hợp lệ.')
+        clamped = min(timestamp_ms, max(0, metadata.duration_ms - 1))
+        return await preview_frame(self.service._path(ident)/job['input'], self.service.tools, clamped, width=960, metadata=metadata)
 
     async def _start_job(self, job):
         if job.get('long_ocr') and job['status'] == 'imported' and not job.get('ocr_preview_checked'):
@@ -405,7 +458,25 @@ class PersonalVideoRuntime:
             job = self.service._job(ident)
             if 'mp4' in job['outputs']:
                 return
-            await self.service.export(ident, dict(format='mp4', quality='balanced'))
+            st = normalize_subtitle_style(job.get('subtitle_style'))
+            meta = job.get('metadata') or {}
+            height = int(meta.get('height') or 1080)
+            font_size = max(18, min(120, round(height * float(st['sizeFraction']))))
+            pos_val = float(st['position'])
+            pos_name = 'top' if pos_val < 0.35 else 'center' if pos_val < 0.65 else 'bottom'
+            margin_v = max(12, min(400, round(height * (pos_val if pos_name == 'top' else (1. - pos_val)))))
+            roi = job.get('options', {}).get('roi')
+            style_spec = dict(
+                font_size=font_size,
+                color='#FFE84D' if st['yellowText'] else '#FFFFFF',
+                outline=2.5 if st['outline'] else 0.,
+                background=bool(st['background']),
+                background_opacity=.72 if st['background'] else .65,
+                position=pos_name,
+                margin_v=margin_v,
+                cover_roi=tuple(roi) if (st['blurOriginal'] and roi) else None,
+            )
+            await self.service.export(ident, dict(format='mp4', quality='balanced', style=style_spec))
             self.active_id = ident
             self.runner = asyncio.create_task(self._finish(ident), name='personal-render')
 
@@ -420,12 +491,20 @@ class PersonalVideoRuntime:
                 self.runner.cancel()
                 await asyncio.gather(self.runner, return_exceptions=True)
 
+    async def delete_film(self, ident):
+        async with self.lock:
+            self.service._job(ident)
+            if self.active_id == ident and self.busy:
+                raise VideoMediaError('video_busy', 'Hãy bấm Tạm dừng dự án này trước khi xóa.')
+            return await self.service.delete(ident)
+
     async def close(self):
         await self.service.close()
         if self.runner and not self.runner.done():
             self.runner.cancel()
             await asyncio.gather(self.runner, return_exceptions=True)
         await self.manager.memory.flush()
+        await self.drive.close()
         await self.gemini.close()
         await self.client.close()
         self.store.close()
@@ -444,7 +523,7 @@ def personal_video_app(runtime, static_path):
     async def headers(request, call_next):
         response = await call_next(request)
         response.headers.update({'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-            'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+            'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
         return response
 
     cookie_name = 'personal_video_'+str(runtime.port)
@@ -462,10 +541,12 @@ def personal_video_app(runtime, static_path):
 
     @app.exception_handler(ChatGPTError)
     @app.exception_handler(VideoMediaError)
+    @app.exception_handler(DriveSyncError)
     async def failure(request, error):
         from fastapi.responses import JSONResponse
-        return JSONResponse(status_code=409 if error.code == 'video_busy' else 400,
-            content=dict(error=str(error), code=error.code))
+        code = getattr(error, 'code', 'error')
+        return JSONResponse(status_code=409 if code == 'video_busy' else 400,
+            content=dict(error=str(error), code=code, needs_auth=bool(getattr(error, 'needs_auth', False))))
 
     @app.get('/')
     async def index():
@@ -498,7 +579,12 @@ def personal_video_app(runtime, static_path):
 
     @app.get('/api/state', dependencies=[Depends(admin)])
     async def state():
-        return dict(account=runtime.client.public_state(), jobs=runtime.service.list_jobs(), gemini_ready=runtime.gemini.configured, waits=runtime.manager.waits, busy=bool(runtime.busy), active_id=runtime.active_id,
+        email = runtime.drive.account_email
+        return dict(account=runtime.client.public_state(), jobs=runtime.service.list_jobs(),
+            gemini_ready=runtime.gemini.configured, gemini_verified=runtime.manager.gemini_verified or runtime.vault.any_verified,
+            gemini_vault=runtime.vault.public_state(), drive=runtime.drive.public_state(),
+            movie_count=len(runtime.movies.list_movies(account_email=email)),
+            waits=runtime.manager.waits, busy=bool(runtime.busy), active_id=runtime.active_id,
             media_ready=runtime.service.tools is not None, data_location=str(runtime.directory))
 
     @app.post('/api/account/login', dependencies=[Depends(admin)])
@@ -536,13 +622,273 @@ def personal_video_app(runtime, static_path):
 
     @app.post('/api/gemini', dependencies=[Depends(admin)])
     async def gemini(request: Request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise VideoMediaError('invalid_key', 'Dữ liệu khóa Gemini không hợp lệ.')
+        model = body.get('model') if isinstance(body.get('model'), str) else None
+        mode = body.get('mode') if isinstance(body.get('mode'), str) else None
+        sync_drive = body.get('sync_drive') if isinstance(body.get('sync_drive'), bool) else None
+        verify = bool(body.get('verify', False))
+        slot = int(body.get('slot', 1)) if isinstance(body.get('slot', 1), int) else 1
+
         async with runtime.lock:
             runtime.require_idle()
-            key = (await request.json()).get('key', '')
-            if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{10,150}', key):
-                raise VideoMediaError('invalid_key', 'Khóa Gemini không hợp lệ.')
-            runtime.gemini_key = key
+            if 'slots' in body and isinstance(body['slots'], dict):
+                updates = {}
+                for k_str, val in body['slots'].items():
+                    try:
+                        s_num = int(k_str)
+                    except (ValueError, TypeError):
+                        continue
+                    updates[s_num] = val
+                try:
+                    runtime.vault.configure(slots_updates=updates, mode=mode, model=model,
+                        sync_drive=sync_drive, account_email=runtime.drive.account_email)
+                except ValueError as err:
+                    raise VideoMediaError('invalid_key', str(err)) from None
+                runtime.manager.gemini_verified = runtime.vault.any_verified
+                verify_target_slot = next((s for s in (1, 2, 3) if s in runtime.vault.slots), 1)
+                verify_key_val = runtime.vault.slots.get(verify_target_slot, '')
+            elif 'key' in body:
+                try:
+                    verify_key_val = runtime.vault.set_single_key(body.get('key', ''), slot=slot,
+                        model=model, mode=mode, sync_drive=sync_drive, account_email=runtime.drive.account_email)
+                except ValueError as err:
+                    raise VideoMediaError('invalid_key', str(err)) from None
+                verify_target_slot = slot
+                runtime.manager.gemini_verified = False
+            else:
+                try:
+                    runtime.vault.configure(mode=mode, model=model, sync_drive=sync_drive,
+                        account_email=runtime.drive.account_email)
+                except ValueError as err:
+                    raise VideoMediaError('invalid_key', str(err)) from None
+                verify_target_slot = 1
+                verify_key_val = runtime.vault.primary_key()
+
+        drive_synced = False
+        drive_note = ''
+        if runtime.vault.sync_drive and runtime.drive.connected and runtime.vault.configured:
+            try:
+                await runtime.drive.save_api_vault(runtime.vault.export_vault_payload())
+                drive_synced = True
+            except Exception:
+                drive_note = ' (Chưa đồng bộ được lên Drive; đã lưu mã hóa DPAPI trên máy.)'
+
+        if not verify or not verify_key_val or not hasattr(runtime.gemini, 'verify_key'):
+            return dict(ok=True, verified=runtime.vault.any_verified, drive_synced=drive_synced,
+                        vault=runtime.vault.public_state())
+        target_model = (model or runtime.vault.model or '').strip()
+        try:
+            verified, message = await runtime.gemini.verify_key(target_model, key=verify_key_val)
+        except TypeError:
+            verified, message = await runtime.gemini.verify_key(target_model)
+        async with runtime.lock:
+            if runtime.vault.slots.get(verify_target_slot) == verify_key_val:
+                runtime.vault.set_verified(verify_target_slot, verified)
+                runtime.manager.gemini_verified = runtime.vault.any_verified
+        if drive_synced:
+            message = f'{message} Đã ghi nhớ khóa bằng tài khoản Google Drive ({runtime.drive.account_email}).'
+        elif drive_note:
+            message = message + drive_note
+        return dict(ok=True, verified=verified, message=message, drive_synced=drive_synced,
+                    vault=runtime.vault.public_state())
+
+    @app.post('/api/gemini/verify', dependencies=[Depends(admin)])
+    async def gemini_verify(request: Request):
+        body = await request.json()
+        slot = int(body.get('slot', 1)) if isinstance(body, dict) and isinstance(body.get('slot', 1), int) else 1
+        model = str(body.get('model') or runtime.vault.model or '').strip() if isinstance(body, dict) else runtime.vault.model
+        key = runtime.vault.slots.get(slot, '')
+        if not key:
+            raise VideoMediaError('no_api_key', f'Chưa nhập khóa Gemini ở vị trí {slot}.')
+        if not hasattr(runtime.gemini, 'verify_key'):
+            return dict(ok=True, verified=False, message='Backend hiện tại không hỗ trợ kiểm thử trực tuyến.')
+        try:
+            verified, message = await runtime.gemini.verify_key(model, key=key)
+        except TypeError:
+            verified, message = await runtime.gemini.verify_key(model)
+        runtime.vault.set_verified(slot, verified)
+        runtime.manager.gemini_verified = runtime.vault.any_verified
+        return dict(ok=True, slot=slot, verified=verified, message=message, vault=runtime.vault.public_state())
+
+    @app.post('/api/gemini/clear', dependencies=[Depends(admin)])
+    async def gemini_clear():
+        async with runtime.lock:
+            runtime.require_idle()
+            runtime.vault.clear_all()
+            runtime.manager.gemini_verified = False
+            runtime.manager.active_gemini_key = ''
+        return dict(ok=True, vault=runtime.vault.public_state())
+
+    # ---------------- Google Drive OAuth & Sync ----------------
+
+    @app.post('/api/drive/oauth-config', dependencies=[Depends(admin)])
+    async def drive_oauth_config(request: Request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise DriveSyncError('invalid_oauth_json', 'Thiếu tệp JSON cấu hình Google Desktop.')
+        state_data = runtime.drive.configure_oauth(
+            raw_json=str(body.get('raw_json', '')),
+            client_id=str(body.get('client_id', '')),
+            client_secret=str(body.get('client_secret', '')),
+        )
+        if body.get('auto_connect'):
+            redirect_uri = f'http://127.0.0.1:{runtime.port}/auth/google/callback'
+            return dict(state_data, url=runtime.drive.begin_sign_in(redirect_uri))
+        return state_data
+
+    @app.post('/api/drive/connect', dependencies=[Depends(admin)])
+    async def drive_connect():
+        redirect_uri = f'http://127.0.0.1:{runtime.port}/auth/google/callback'
+        return dict(url=runtime.drive.begin_sign_in(redirect_uri))
+
+    @app.get('/auth/google/callback')
+    async def google_callback(request: Request):
+        try:
+            email = await runtime.drive.finish_sign_in(dict(request.query_params))
+            # Auto-restore Gemini API vault from appDataFolder if user has keys saved on Drive
+            restored_note = ''
+            with suppress(Exception):
+                remote_vault = await runtime.drive.load_api_vault()
+                if remote_vault and runtime.vault.merge_remote_vault(remote_vault):
+                    restored_note = ' Đã khôi phục khóa Gemini đã lưu từ Google Drive.'
+                elif runtime.vault.sync_drive and runtime.vault.configured:
+                    runtime.vault.configure(account_email=email)
+                    await runtime.drive.save_api_vault(runtime.vault.export_vault_payload())
+            with suppress(Exception):
+                await runtime.movies.refresh_from_drive()
+            return HTMLResponse(
+                '<!doctype html><html lang="vi"><meta charset="utf-8"><title>Kết nối Google Drive</title>'
+                f'<body style="font-family:Segoe UI,Arial;background:#0f1b2e;color:#edf3fb;padding:32px"><h1>Đã kết nối Google Drive ({email})</h1>'
+                f'<p>Đã đồng bộ Kho phim.{restored_note} Bạn có thể đóng tab này và quay lại cửa sổ Gemini ORC.</p></body></html>'
+            )
+        except DriveSyncError as error:
+            runtime.drive.set_status(str(error), needs_auth=error.needs_auth)
+            return HTMLResponse(
+                '<!doctype html><html lang="vi"><meta charset="utf-8"><title>Chưa kết nối Google Drive</title>'
+                '<body style="font-family:Segoe UI,Arial;background:#0f1b2e;color:#edf3fb;padding:32px">'
+                '<h1>Chưa kết nối được Google Drive.</h1><p>Quay lại cửa sổ Gemini ORC để xem nguyên nhân và thử lại.</p></body></html>',
+                status_code=400,
+            )
+
+    @app.post('/api/drive/disconnect', dependencies=[Depends(admin)])
+    async def drive_disconnect():
+        runtime.drive.disconnect()
+        return runtime.drive.public_state()
+
+    @app.post('/api/drive/sync', dependencies=[Depends(admin)])
+    async def drive_sync():
+        vault_restored = False
+        if runtime.vault.sync_drive:
+            with suppress(Exception):
+                remote_vault = await runtime.drive.load_api_vault()
+                if remote_vault and runtime.vault.merge_remote_vault(remote_vault):
+                    vault_restored = True
+                elif runtime.vault.configured:
+                    await runtime.drive.save_api_vault(runtime.vault.export_vault_payload())
+        movies = await runtime.movies.refresh_from_drive()
+        return dict(ok=True, movies=movies, vault_restored=vault_restored,
+                    drive=runtime.drive.public_state(), vault=runtime.vault.public_state())
+
+    # ---------------- Movie Library (Kho phim) ----------------
+
+    @app.get('/api/movies', dependencies=[Depends(admin)])
+    async def list_movies(query: str = '', sort: str = 'recent'):
+        return dict(
+            movies=runtime.movies.list_movies(account_email=runtime.drive.account_email, query=query, sort=sort),
+            drive=runtime.drive.public_state(),
+        )
+
+    @app.post('/api/movies/from-job/{ident}', dependencies=[Depends(admin)])
+    async def movie_from_job(ident: str, request: Request):
+        body = await request.json() if request.headers.get('content-length', '0') not in ('', '0') else {}
+        title = str(body.get('title', '')) if isinstance(body, dict) else ''
+        upload_drive = bool(body.get('upload', False)) if isinstance(body, dict) else False
+        job = runtime.service._job(ident)
+        rows = await runtime.service.preview_rows(ident)
+        source_path = runtime.service._path(ident) / job['input']
+        movie = await runtime.movies.save_from_job(
+            job=job,
+            source_path=source_path,
+            rows=rows,
+            title=title,
+            style=job.get('subtitle_style'),
+            account_email=runtime.drive.account_email,
+        )
+        if upload_drive and runtime.drive.connected:
+            movie = await runtime.movies.upload_to_drive(movie['id'])
+        return movie
+
+    @app.post('/api/movies/import', dependencies=[Depends(admin)])
+    async def movie_import(request: Request, x_video_name: str = Header(default='')):
+        stream = request.stream().__aiter__()
+        carry = b''
+        async def reader(size):
+            nonlocal carry
+            while not carry:
+                carry = await anext(stream, b'')
+                if not carry:
+                    return b''
+            result, carry = carry[:size], carry[size:]
+            return result
+        return await runtime.movies.import_local_file(
+            unquote(x_video_name)[:300], reader, account_email=runtime.drive.account_email
+        )
+
+    @app.post('/api/movies/{movie_id}/upload', dependencies=[Depends(admin)])
+    async def movie_upload(movie_id: str):
+        return await runtime.movies.upload_to_drive(movie_id)
+
+    @app.post('/api/movies/{movie_id}/download', dependencies=[Depends(admin)])
+    async def movie_download(movie_id: str):
+        return await runtime.movies.download_from_drive(movie_id)
+
+    @app.post('/api/movies/{movie_id}/progress', dependencies=[Depends(admin)])
+    async def movie_progress(movie_id: str, request: Request):
+        body = await request.json()
+        return await runtime.movies.update_progress(
+            movie_id, str(body.get('episode_id', '')), int(body.get('position_ms', 0))
+        )
+
+    @app.delete('/api/movies/{movie_id}', dependencies=[Depends(admin)])
+    async def movie_delete(movie_id: str):
+        await runtime.movies.delete_local(movie_id)
         return dict(ok=True)
+
+    @app.get('/api/movies/{movie_id}/cover', dependencies=[Depends(admin)])
+    async def movie_cover(movie_id: str):
+        rec = runtime.movies.get(movie_id)
+        cover = Path(rec.get('coverPath', '')) if rec.get('coverPath') else None
+        if not cover or not cover.is_file():
+            raise HTTPException(404)
+        return FileResponse(cover, media_type='image/jpeg')
+
+    @app.get('/api/movies/{movie_id}/episodes/{ep_id}/media', dependencies=[Depends(admin)])
+    async def movie_media(movie_id: str, ep_id: str):
+        return FileResponse(runtime.movies.episode_media_path(movie_id, ep_id))
+
+    @app.get('/api/movies/{movie_id}/episodes/{ep_id}/frame', dependencies=[Depends(admin)])
+    async def movie_episode_frame(movie_id: str, ep_id: str, timestamp_ms: int = 0):
+        path = runtime.movies.episode_media_path(movie_id, ep_id)
+        if not runtime.service.tools:
+            raise VideoMediaError('ffmpeg_missing', 'Chưa có FFmpeg trên máy.')
+        jpeg = await preview_frame(path, runtime.service.tools, max(0, int(timestamp_ms)), width=960)
+        return Response(content=jpeg, media_type='image/jpeg')
+
+    @app.get('/api/movies/{movie_id}/episodes/{ep_id}/captions', dependencies=[Depends(admin)])
+    async def movie_captions(movie_id: str, ep_id: str):
+        return runtime.movies.episode_captions(movie_id, ep_id)
+
+    @app.get('/api/movies/{movie_id}/episodes/{ep_id}/srt', dependencies=[Depends(admin)])
+    async def movie_srt(movie_id: str, ep_id: str):
+        title, content = runtime.movies.episode_srt(movie_id, ep_id)
+        safe = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', '_', title).strip(' .')[:150] or 'Phim'
+        return Response(
+            content=content.encode('utf-8-sig'),
+            media_type='text/plain; charset=utf-8',
+            headers={'Content-Disposition': f'attachment; filename="{safe}.vi.srt"'},
+        )
 
     @app.post('/api/films', dependencies=[Depends(admin)])
     async def upload(request: Request, source: str = 'zh', x_video_name: str = Header(default=''),
@@ -577,6 +923,11 @@ def personal_video_app(runtime, static_path):
             raise VideoMediaError('invalid_preview', 'Nhập mốc và vùng thử OCR.')
         return await runtime.check_ocr(ident, data.get('timestamp_ms'), data.get('roi'))
 
+    @app.get('/api/films/{ident}/frame', dependencies=[Depends(admin)])
+    async def film_frame(ident: str, timestamp_ms: int = 0):
+        jpeg = await runtime.get_frame_jpeg(ident, timestamp_ms)
+        return Response(content=jpeg, media_type='image/jpeg')
+
     @app.post('/api/films/{ident}/resume', dependencies=[Depends(admin)])
     async def resume(ident: str, preview_id: str = '', confirm_blank: bool = False):
         await runtime.resume(ident, preview_id, confirm_blank)
@@ -585,6 +936,11 @@ def personal_video_app(runtime, static_path):
     @app.post('/api/films/{ident}/pause', dependencies=[Depends(admin)])
     async def pause(ident: str):
         await runtime.pause(ident)
+        return dict(ok=True)
+
+    @app.delete('/api/films/{ident}', dependencies=[Depends(admin)])
+    async def delete_film(ident: str):
+        await runtime.delete_film(ident)
         return dict(ok=True)
 
     @app.post('/api/films/{ident}/mp4', dependencies=[Depends(admin)])
@@ -607,6 +963,27 @@ def personal_video_app(runtime, static_path):
         rows = await runtime.service.preview_rows(ident)
         return [dict(start=r['start_ms'], end=r['end_ms'], text=r['translation'])
                 for r in rows if r.get('translation')]
+
+    @app.get('/api/films/{ident}/segments', dependencies=[Depends(admin)])
+    async def film_segments(ident: str, offset: int = 0, limit: int = 100):
+        return await runtime.service.detail(ident, offset=max(0, offset), limit=min(500, max(1, limit)))
+
+    @app.post('/api/films/{ident}/segments', dependencies=[Depends(admin)])
+    async def film_edit_segments(ident: str, request: Request):
+        body = await request.json()
+        changes = body.get('changes', []) if isinstance(body, dict) else []
+        if not isinstance(changes, list) or not changes:
+            raise VideoMediaError('invalid_segment', 'Không có thay đổi phụ đề nào.')
+        return await runtime.service.edit(ident, changes)
+
+    @app.post('/api/films/{ident}/style', dependencies=[Depends(admin)])
+    async def film_style(ident: str, request: Request):
+        body = await request.json()
+        async with runtime.lock:
+            job = runtime.service._job(ident)
+            job['subtitle_style'] = normalize_subtitle_style(body if isinstance(body, dict) else None)
+            await runtime.service._save(job)
+        return dict(ok=True, style=job['subtitle_style'])
 
     @app.post('/api/close', dependencies=[Depends(admin)])
     async def close():

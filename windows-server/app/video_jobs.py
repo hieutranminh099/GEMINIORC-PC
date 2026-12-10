@@ -384,6 +384,7 @@ class VideoJobService:
             if value >= 1 or now-last_progress_save >= 1:
                 await self._save(job)
                 last_progress_save = now
+        flush_ocr_on_pause = None
         try:
             rows=await asyncio.to_thread(self._read_timeline,ident)
             if not job.get('extraction_complete',bool(rows)):
@@ -418,10 +419,15 @@ class VideoJobService:
                         RapidOcrRecognizer(language=language, model_roots=self.runtime_roots, dense=long_ocr)), opts.source)
                     draft = job.get('early_drafts', False)
                     saved = rows if draft else list(rows)
-                    cursor = job.get('extraction_progress_ms', 0)
-                    if draft:
-                        # The atomic timeline may be newer than project.json after a crash.
-                        cursor = max((r.get('ocr_resume_ms', 0) for r in saved), default=0)
+                    cursor = max(
+                        job.get('extraction_progress_ms', 0),
+                        max((r.get('ocr_resume_ms', 0) for r in saved), default=0),
+                    )
+                    if long_ocr and cursor > 0:
+                        job['progress']['ocr_percent'] = max(
+                            job['progress'].get('ocr_percent', 0),
+                            round(100 * cursor / max(1, job['metadata']['duration_ms']), 1),
+                        )
                     first_draft, draft_stride = (4, 8) if long_ocr else (12, 10)
                     next_draft = first_draft if len(saved) < first_draft else len(saved) + draft_stride
                     overlap = draft and job.get('overlap_drafts', False)
@@ -432,13 +438,22 @@ class VideoJobService:
                     pending = start_draft() if overlap and len(saved) >= first_draft else None
                     async def checkpoint(new_rows,pts):
                         nonlocal next_draft, pending
+                        pts = max(job.get('extraction_progress_ms', 0), pts)
+                        job['extraction_progress_ms'] = pts
+                        if not new_rows:
+                            if long_ocr:
+                                job['progress']['ocr_percent'] = max(
+                                    job['progress'].get('ocr_percent', 0),
+                                    round(100 * pts / max(1, job['metadata']['duration_ms']), 1),
+                                )
+                            await self._save(job)
+                            return
                         for row in new_rows:
                             row.update(id=f'ocr-{len(saved)+1:06d}',language=opts.source,quality='draft')
                             saved.append(row)
                         if draft and new_rows:
                             saved[-1]['ocr_resume_ms'] = pts
                             _segments(saved[max(0,len(saved)-len(new_rows)-1):],job['metadata']['duration_ms'])
-                        job['extraction_progress_ms']=pts
                         await self._write_timeline(job,saved)
                         if draft and len(saved) >= next_draft:
                             if pending is not None:
@@ -454,16 +469,37 @@ class VideoJobService:
                                 await self.manager.translate_timeline(self,job,saved,ready,draft=True)
                             next_draft = len(saved) + draft_stride
                     async def ocr_progress(value):
+                        floor_ratio = job.get('extraction_progress_ms', 0) / max(1, job['metadata']['duration_ms'])
+                        effective = max(value, floor_ratio)
                         if long_ocr:
-                            job['progress']['ocr_percent'] = round(100 * value, 1)
+                            job['progress']['ocr_percent'] = round(100 * effective, 1)
                         if pending is not None and pending.done():
                             await pending
                         if value < 1.:
-                            job['ocr_last_frame_ms']=max(job.get('ocr_last_frame_ms',0),round(value*job['metadata']['duration_ms']))
+                            job['ocr_last_frame_ms']=max(job.get('ocr_last_frame_ms',0),round(effective*job['metadata']['duration_ms']))
                             job['ocr_frames_observed']=job.get('ocr_frames_observed',0)+1
-                        await progress(value)
+                        await progress(effective)
                     scan_metrics = {}
-                    scan_options = {'sample_ms': 0, 'metrics': scan_metrics} if long_ocr else {}
+                    scan_state = {'safe_cursor_ms': cursor, 'unsaved_rows': []}
+                    async def _flush_ocr_state():
+                        unsaved = scan_state.get('unsaved_rows') or []
+                        safe_ms = max(job.get('extraction_progress_ms', 0), scan_state.get('safe_cursor_ms', 0))
+                        job['extraction_progress_ms'] = safe_ms
+                        if long_ocr and safe_ms > 0:
+                            job['progress']['ocr_percent'] = max(
+                                job['progress'].get('ocr_percent', 0),
+                                round(100 * safe_ms / max(1, job['metadata']['duration_ms']), 1),
+                            )
+                        if unsaved:
+                            for row in unsaved:
+                                row.update(id=f'ocr-{len(saved)+1:06d}', language=opts.source, quality='draft')
+                                saved.append(row)
+                            if draft:
+                                saved[-1]['ocr_resume_ms'] = safe_ms
+                            scan_state['unsaved_rows'] = []
+                            await self._write_timeline(job, saved)
+                    flush_ocr_on_pause = _flush_ocr_state
+                    scan_options = {'sample_ms': 0, 'metrics': scan_metrics, 'scan_state': scan_state} if long_ocr else {'scan_state': scan_state}
                     try:
                         segments=await ocr_video(folder/job['input'],self.tools,recognizer=recognizer,roi=opts.roi,
                             language=opts.source,wait_ready=ready,cancel_event=self.cancel_event,progress=ocr_progress,
@@ -542,6 +578,8 @@ class VideoJobService:
                 count=self.manager.store.db.execute('SELECT count(*) FROM translation_memory WHERE project_id=?',(ident,)).fetchone()[0]
             job['progress']['new_memory']=max(0,count-job['initial_memory_count'])
         except asyncio.CancelledError:
+            if flush_ocr_on_pause is not None:
+                await flush_ocr_on_pause()
             job['status']='interrupted' if self.closed else 'cancelled'
             job['error']='Đã lưu checkpoint. Có thể tiếp tục các câu chưa dịch.'
         except (TranslationError,VideoMediaError) as error:

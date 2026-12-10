@@ -288,3 +288,236 @@ def test_moving_background_weak_boxes_do_not_change_clear_dialogue():
     assert recognizer(frame) == video_ocr.OcrObservation('你好朋友', .99, uncertain=True)
     boxes.pop(0)
     assert recognizer(frame).text == '福'
+
+
+def test_glyph_stability_distinguishes_moving_background_from_char_change():
+    import numpy as np
+    h, w = 40, 120
+    # Frame A: moving dark-ish background + crisp white vertical/horizontal strokes for 2 chars
+    rng = np.random.default_rng(7)
+    bg_a = rng.integers(10, 90, size=(h, w, 3), dtype=np.uint8)
+    bg_b = rng.integers(10, 90, size=(h, w, 3), dtype=np.uint8)
+    mask_same = np.zeros((h, w), dtype=bool)
+    mask_same[8:32, 16:22] = True   # char 1 stroke
+    mask_same[18:24, 12:34] = True  # char 1 crossbar
+    mask_same[8:32, 68:74] = True   # char 2 stroke
+    mask_same[18:24, 62:86] = True  # char 2 crossbar
+    img_a = bg_a.copy()
+    img_a[mask_same] = 250
+    img_same = bg_b.copy()
+    img_same[mask_same] = 250
+    # Frame C: 1-character change (char 1 changes shape, char 2 unchanged)
+    img_changed = bg_b.copy()
+    mask_changed = np.zeros((h, w), dtype=bool)
+    mask_changed[8:14, 12:34] = True
+    mask_changed[26:32, 12:34] = True
+    mask_changed[8:32, 68:74] = True
+    mask_changed[18:24, 62:86] = True
+    img_changed[mask_changed] = 250
+
+    fa = video_ocr.VideoFrame(0, w, h, img_a.tobytes())
+    fb = video_ocr.VideoFrame(120, w, h, img_same.tobytes())
+    fc = video_ocr.VideoFrame(240, w, h, img_changed.tobytes())
+    boxes = ((10, 6, 90, 34),)
+    assert video_ocr._glyphs_stable(fa, fb, boxes) is True
+    assert video_ocr._glyphs_stable(fa, fc, boxes) is False
+
+
+async def test_translation_resilience_unknown_ids_empty_disconnect_and_cancel_during_429(tmp_path, monkeypatch):
+    monkeypatch.setattr(personal_video, 'LONG_OCR_REQUEST_INTERVAL', 0.)
+    from app.video_dialogue import valid_mappings
+    rows_check = [dict(id='ocr-1'), dict(id='ocr-2')]
+    # Unknown IDs, duplicates, and blank strings are filtered out by valid_mappings.
+    parsed = valid_mappings([
+        dict(id='ocr-1', translation='Ổn'),
+        dict(id='unknown-99', translation='Lạ'),
+        dict(id='ocr-2', translation='   '),
+    ], rows_check)
+    assert parsed == {'ocr-1': 'Ổn'}
+
+    # Empty response & disconnect retries preserve already-saved valid IDs.
+    calls = []
+    class FlakyGemini(FakePlan):
+        async def translate_rows(self, targets, source, dialogue, model):
+            calls.append([t['id'] for t in targets])
+            if len(calls) == 1:
+                return {'ocr-1': 'Đã lưu', 'unknown-id': 'Bỏ qua'}, {}
+            if len(calls) == 2:
+                raise TranslationError('provider_unavailable', 'Mất kết nối tạm thời', retry_after_ms=5)
+            return {}, {}
+
+    runtime = PersonalVideoRuntime(tmp_path / 'flaky', client=FakePlan(), gemini=FlakyGemini())
+    class Service:
+        async def _write_timeline(self, job, rows):
+            pass
+    job = dict(options={'source': 'zh'}, progress={'ai_calls': 0})
+    rows = [dict(id='ocr-1', text='你好'), dict(id='ocr-2', text='再见')]
+    try:
+        with pytest.raises(personal_video.VideoMediaError) as exc:
+            await runtime.manager._translate_long_group(Service(), job, rows, rows,
+                dict(turn_order=['ocr-1', 'ocr-2']), lambda _: asyncio.sleep(0), 'translating')
+        assert exc.value.code == 'invalid_mapping'
+        assert rows[0]['translation'] == 'Đã lưu'
+        assert not rows[1].get('translation')
+        assert calls == [['ocr-1', 'ocr-2'], ['ocr-2'], ['ocr-2']]
+    finally:
+        await runtime.close()
+
+    # Cancelling while sleeping on 429 cooldown must stop promptly.
+    class QuotaGemini(FakePlan):
+        async def translate_rows(self, targets, source, dialogue, model):
+            raise TranslationError('quota_exceeded', '429', retry_after_ms=30000)
+    runtime2 = PersonalVideoRuntime(tmp_path / 'cancel429', client=FakePlan(), gemini=QuotaGemini())
+    job2 = dict(options={'source': 'zh'}, progress={'ai_calls': 0})
+    rows2 = [dict(id='ocr-1', text='好')]
+    try:
+        task = asyncio.create_task(runtime2.manager._translate_long_group(
+            Service(), job2, rows2, rows2, {}, lambda _: asyncio.sleep(0), 'translating'))
+        await asyncio.sleep(.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1.)
+    finally:
+        await runtime2.close()
+
+
+def test_dialogue_pronouns_multi_role_qa_and_uncertain_ocr():
+    from app.video_dialogue import windows
+    glossary = '\n'.join([
+        '小林 = Tiểu Lâm',
+        '母亲 = mẹ',
+        '陈总 = sếp Trần',
+        '小林→母亲 = con/mẹ',
+        '小林→陈总 = em/anh',
+    ])
+    notes = '\n'.join([
+        '00:00 | Tiểu Lâm nói với mẹ trong bếp',
+        '00:20 | Tiểu Lâm gặp sếp Trần ở công ty',
+        '00:40 | Hành lang bệnh viện',
+    ])
+    rows = [
+        dict(id='c1', start_ms=0, end_ms=1000, text='吃饭了吗？', source_type='OCR', confidence=.95),
+        dict(id='c2', start_ms=1200, end_ms=2200, text='吃过了。', source_type='OCR', confidence=.95, review_required=True),
+        dict(id='c3', start_ms=20000, end_ms=21000, text='文件准备好了吗？', source_type='OCR', confidence=.95),
+        dict(id='c4', start_ms=21200, end_ms=22200, text='准备好了。', source_type='OCR', confidence=.95),
+        dict(id='c5', start_ms=40000, end_ms=41000, text='你先回去吧。', source_type='OCR', confidence=.95),
+    ]
+    batches = list(windows(rows, notes, glossary))
+    assert len(batches) == 3
+    # Scene 1 (Vietnamese scene note + dropped-subject Q&A): matches 小林→母亲 only, NOT 小林→陈总.
+    t1, ctx1 = batches[0]
+    assert '小林→母亲 = con/mẹ' in ctx1['film_glossary']
+    assert '小林→陈总' not in ctx1['film_glossary']
+    # review_required marks uncertain_source=True on cue_text.
+    from app.video_dialogue import cue_text
+    assert cue_text(t1[1]).get('uncertain_source') is True
+    # Scene 2 (multi-role switch for Tiểu Lâm): matches 小林→陈总 only, NOT 小林→母亲.
+    _, ctx2 = batches[1]
+    assert '小林→陈总 = em/anh' in ctx2['film_glossary']
+    assert '小林→母亲' not in ctx2['film_glossary']
+    # Scene 3 (no speaker evidence): no forced pronoun pair in glossary.
+    _, ctx3 = batches[2]
+    assert ctx3['film_glossary'] == ''
+
+
+async def test_frame_preview_endpoint_and_gemini_verified_flag(tmp_path, monkeypatch):
+    async def probe(*args, **kwargs):
+        return VideoMetadata(10000, 360, 640, 25, ({'index': 0, 'type': 'video', 'codec': 'h264'},), 12, 'mp4')
+    async def fake_frame(*args, **kwargs):
+        return b'\xff\xd8\xff\xd9'
+    monkeypatch.setattr(video_jobs, 'probe_video', probe)
+    monkeypatch.setattr(personal_video, 'preview_frame', fake_frame)
+
+    def service(directory, manager, **kwargs):
+        return VideoJobService(directory, manager, tools=Toolchain('ffmpeg', 'ffprobe'))
+
+    runtime = PersonalVideoRuntime(tmp_path, client=FakePlan(), service_factory=service)
+    app = personal_video_app(runtime, ROOT / 'windows-server/personal-video')
+    auth = {'Authorization': 'Bearer ' + runtime.admin_token}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1', headers=auth) as api:
+            assert (await api.post('/api/gemini', json={'key': 'AQ.synthetic_fixture_456'})).status_code == 200
+            st = (await api.get('/api/state')).json()
+            assert st['gemini_ready'] is True and st['gemini_verified'] is False
+            upload = await api.post('/api/films?provider=gemini&gemini_model=gemini-2.5-flash&long_ocr=true',
+                content=b'fixture', headers={'X-Video-Name': 'portrait.mp4'})
+            upload.raise_for_status()
+            ident = upload.json()[0]['id']
+            frame = await api.get(f'/api/films/{ident}/frame?timestamp_ms=1500')
+            assert frame.status_code == 200 and frame.headers['content-type'] == 'image/jpeg'
+            assert frame.content == b'\xff\xd8\xff\xd9'
+    finally:
+        await runtime.close()
+
+
+async def test_pause_during_blank_stretch_resumes_from_saved_progress_without_resetting_to_zero(tmp_path, monkeypatch):
+    """Pausing during a long silent/blank stretch (0 cues so far) must preserve extraction_progress_ms and ocr_percent."""
+    duration = 100_000  # 100s
+    starts = []
+    reached_30s = asyncio.Event()
+    pause_gate = asyncio.Event()
+
+    async def probe(*args, **kwargs):
+        return VideoMetadata(duration, 360, 640, 25, ({'index': 0, 'type': 'video', 'codec': 'h264'},), 12, 'mp4')
+
+    async def fake_frames(*args, start_ms=0, **kwargs):
+        starts.append(start_ms)
+        if start_ms == 0:
+            # 30 seconds of blank video with no subtitles yet, then wait for pause
+            for ts in range(0, 31_000, 1000):
+                yield video_ocr.VideoFrame(ts, 2, 2, bytes([0] * 12))
+            reached_30s.set()
+            await pause_gate.wait()
+        else:
+            # Resumed from >= 30s -> deliver 1 subtitle at 50s and reach EOF
+            yield video_ocr.VideoFrame(start_ms, 2, 2, bytes([0] * 12))
+            yield video_ocr.VideoFrame(50_000, 2, 2, bytes(range(1, 13)))
+            yield video_ocr.VideoFrame(52_000, 2, 2, bytes([0] * 12))
+            yield video_ocr.VideoFrame(99_500, 2, 2, bytes([0] * 12))
+
+    class SimpleRec:
+        cache_exact_frames = False
+        def __call__(self, frame):
+            if frame.rgb[0] == 1:
+                return video_ocr.OcrObservation('继续', .99)
+            return video_ocr.OcrObservation('', 0.)
+
+    class FakeGemini(FakePlan):
+        async def translate_rows(self, targets, source, dialogue, model):
+            return {t['id']: 'Tiếp tục' for t in targets}, {}
+
+    monkeypatch.setattr(video_jobs, 'probe_video', probe)
+    monkeypatch.setattr(video_ocr, 'probe_video', probe)
+    monkeypatch.setattr(video_ocr, 'iter_video_frames', fake_frames)
+    monkeypatch.setattr(video_ocr, 'preview_ocr', lambda *a: asyncio.sleep(0, result=(500, video_ocr.OcrObservation('继续', .99), 'jpg')))
+
+    def service(directory, manager, **kwargs):
+        return VideoJobService(directory, manager, tools=Toolchain('ffmpeg', 'ffprobe'),
+                               recognizer_factory=lambda _: SimpleRec())
+
+    runtime = PersonalVideoRuntime(tmp_path, client=FakePlan(), gemini=FakeGemini(), service_factory=service)
+    app = personal_video_app(runtime, ROOT / 'windows-server/personal-video')
+    auth = {'Authorization': 'Bearer ' + runtime.admin_token}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1', headers=auth) as api:
+            up = await api.post('/api/films?provider=gemini&gemini_model=gemini-2.5-flash&long_ocr=true',
+                content=b'fixture', headers={'X-Video-Name': 'long.mp4'})
+            up.raise_for_status()
+            ident = up.json()[0]['id']
+            pv = (await api.post(f'/api/films/{ident}/ocr-preview', json={'timestamp_ms': 500, 'roi': [0, .5, 1, 1]})).json()
+            (await api.post(f'/api/films/{ident}/resume', params={'preview_id': pv['preview_id']})).raise_for_status()
+            await asyncio.wait_for(reached_30s.wait(), 5)
+            # Pause while 0 cues have been found yet at 30% progress
+            (await api.post(f'/api/films/{ident}/pause')).raise_for_status()
+            paused_job = runtime.service._job(ident)
+            assert paused_job['extraction_progress_ms'] >= 30_000
+            assert paused_job['progress']['ocr_percent'] >= 30.0
+
+            # Resume -> must start from >= 30_000 ms, NOT 0!
+            (await api.post(f'/api/films/{ident}/resume')).raise_for_status()
+            await asyncio.wait_for(runtime.runner, 5)
+            final = runtime.service._job(ident)
+            assert final['status'] == 'completed'
+            assert len(starts) == 2 and starts[0] == 0 and starts[1] >= 30_000
+    finally:
+        await runtime.close()

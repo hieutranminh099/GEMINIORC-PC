@@ -296,6 +296,29 @@ class GeminiProvider:
         finally:
             timing.elapsed('api_parse', parse_started)
 
+    async def verify_key(self, model: str = '', key: str | None = None) -> tuple[bool, str]:
+        key = key if key is not None else self.key_getter()
+        if not key:
+            return False, 'Chưa có khóa Gemini.'
+        target = model.strip() if isinstance(model, str) else ''
+        url = (f'https://generativelanguage.googleapis.com/v1beta/models/{target}'
+               if re.fullmatch(r'gemini-[a-z0-9.-]{1,90}', target)
+               else 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1')
+        try:
+            response = await self.client.get(url, headers={'x-goog-api-key': key}, timeout=10.)
+        except httpx.HTTPError:
+            return False, 'Không kết nối được tới máy chủ Google để kiểm thử khóa. Kiểm tra Internet.'
+        if response.status_code == 200:
+            return True, (f'Kiểm thử thành công: Google đã xác thực khóa Gemini và model {target}.'
+                          if target else 'Kiểm thử thành công: Google đã xác thực khóa Gemini.')
+        if response.status_code in (400, 401, 403):
+            return False, 'Khóa Gemini không hợp lệ hoặc không có quyền truy cập.'
+        if response.status_code == 404:
+            return False, f'Khóa hợp lệ nhưng không tìm thấy model "{target}" trên Google Gemini.'
+        if response.status_code == 429:
+            return False, 'Khóa đã nhận nhưng Google đang giới hạn lượt gọi (429).'
+        return False, f'Google trả về mã {response.status_code} khi kiểm thử khóa.'
+
     async def close(self):
         await self.client.aclose()
 
