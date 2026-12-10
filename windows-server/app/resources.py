@@ -11,9 +11,10 @@ from contextlib import asynccontextmanager
 
 
 class ResourceManager:
-    def __init__(self, semaphore=None, *, slots=2):
+    def __init__(self, semaphore=None, *, slots=2, max_video=1):
         self.semaphore = semaphore or asyncio.Semaphore(slots)
         self.slots = slots
+        self.max_video = max(1, int(max_video))
         self._live_owners = set()
         self._live_waiters = 0
         self._active = 0
@@ -52,7 +53,7 @@ class ResourceManager:
             self._notify()
         try:
             while (self._active >= self.slots or
-                   (not live and (self._video_active or self.active_live or self._live_waiters or self._active>self._video_active))):
+                   (not live and (self._video_active >= self.max_video or self.active_live or self._live_waiters or self._active>self._video_active))):
                 changed = self._changed
                 await changed.wait()
             self._active += 1

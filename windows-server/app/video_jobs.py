@@ -77,8 +77,10 @@ def _segments(rows, duration):
             raise VideoMediaError('invalid_timeline','ID phụ đề không hợp lệ hoặc trùng.')
         seen.add(item.id)
         if (not isinstance(item.start_ms,int) or not isinstance(item.end_ms,int) or
-                not 0<=item.start_ms<item.end_ms<=duration+250):
+                not 0<=item.start_ms<item.end_ms<=duration+2000):
             raise VideoMediaError('invalid_timeline','Thời gian phụ đề nằm ngoài video hoặc không hợp lệ.')
+        if item.end_ms > duration and item.start_ms < duration:
+            item = replace(item, end_ms=duration)
         if not isinstance(item.text,str) or not normalize(item.text) or len(item.text)>2000 or not isinstance(item.translation,str) or len(item.translation)>8000:
             raise VideoMediaError('invalid_timeline','Nội dung phụ đề rỗng hoặc quá dài.')
         result.append(item)

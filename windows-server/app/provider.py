@@ -2,6 +2,7 @@ import json
 import hashlib
 import math
 import asyncio
+import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -163,13 +164,28 @@ def validate_translations(translations, count):
     return translations
 
 
+def _suggested_model_from_404(response) -> str:
+    """Safely extract only a suggested gemini-* model ID from a 404 error body."""
+    try:
+        msg = response.json().get('error', {}).get('message', '')
+    except Exception:
+        msg = ''
+    if not isinstance(msg, str):
+        return 'gemini-3.5-flash-lite'
+    found = re.findall(r'models/(gemini-[a-z0-9.-]{1,60})', msg)
+    for m in reversed(found):
+        if m != 'gemini-2.5-flash':
+            return m
+    return 'gemini-3.5-flash-lite'
+
+
 class GeminiProvider:
     def __init__(self, key_getter, transport=None):
         self.key_getter = key_getter
         # Match the two global provider permits and retain idle TLS connections
         # across normal dialogue gaps. Do not create one client per subtitle.
-        self.client = httpx.AsyncClient(timeout=httpx.Timeout(45, connect=10), transport=transport,
-            limits=httpx.Limits(max_connections=2, max_keepalive_connections=2, keepalive_expiry=120))
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=15), transport=transport,
+            limits=httpx.Limits(max_connections=6, max_keepalive_connections=6, keepalive_expiry=120))
         self.cooldown_until = 0.0
         self.cooldown_key = None
         self.quota_failures = 0
@@ -202,23 +218,24 @@ class GeminiProvider:
         finally:
             timing.finish()
 
-    async def translate_rows(self, rows, source, dialogue, model):
+    async def translate_rows(self, rows, source, dialogue, model, *, api_key=None):
         timing = ApiRequestTimings()
         try:
             values, tokens_in, tokens_out = await self._translate([r['text'] for r in rows],
                 source=source, profile='document', mode='smart', model=model, glossary=[], context=[],
-                timing=timing, video_data=dict(targets=rows, source_language=source, **dialogue))
+                timing=timing, video_data=dict(targets=rows, source_language=source, **dialogue), api_key=api_key)
             return values, dict(provider_calls=1, input_tokens=tokens_in, output_tokens=tokens_out)
         finally:
             timing.finish()
 
-    async def _translate(self, texts, *, source, profile, mode, model, glossary, context, timing, video_data=None):
-        key = self.key_getter()
+    async def _translate(self, texts, *, source, profile, mode, model, glossary, context, timing, video_data=None, api_key=None):
+        key = api_key if api_key else self.key_getter()
         if not key:
             raise TranslationError('no_api_key', 'Hãy nhập khóa Gemini API trong mục Cài đặt trên Windows.')
-        blocked = self.availability_error()
-        if blocked is not None:
-            raise blocked
+        if not api_key:
+            blocked = self.availability_error()
+            if blocked is not None:
+                raise blocked
         request_key_id = hashlib.sha256(key.encode()).digest()
         data = translation_data(texts, source, profile, mode, glossary, context)
         if mode == 'fast':
@@ -230,6 +247,14 @@ class GeminiProvider:
             payload['systemInstruction']['parts'][0]['text'] = INSTRUCTIONS
             payload['contents'][0]['parts'][0]['text'] = json.dumps(video_data, ensure_ascii=False)
             payload['generationConfig']['responseJsonSchema'] = translation_schema(video_data['targets'])
+            if model in {'gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-3.7-flash', 'gemini-3.8-flash', 'gemini-3-flash-preview'}:
+                payload['generationConfig']['thinkingConfig'] = {'thinkingLevel': 'minimal'}
+            payload['safetySettings'] = [
+                {'category': 'HARM_CATEGORY_HARASSMENT', 'threshold': 'BLOCK_NONE'},
+                {'category': 'HARM_CATEGORY_HATE_SPEECH', 'threshold': 'BLOCK_NONE'},
+                {'category': 'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'threshold': 'BLOCK_NONE'},
+                {'category': 'HARM_CATEGORY_DANGEROUS_CONTENT', 'threshold': 'BLOCK_NONE'},
+            ]
         timing.diagnostic('api_source_chars', sum(len(text) for text in texts))
         timing.diagnostic('api_context_chars', sum(len(item.get('source', '')) + len(item.get('vi', '')) for item in context))
         timing.diagnostic('api_glossary_entries', len(glossary))
@@ -264,9 +289,14 @@ class GeminiProvider:
                 self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay / 1000)
             raise TranslationError('quota_exceeded', 'Gemini đang giới hạn lượt gọi. Đang chờ hạn thử lại từ máy chủ.', retry_after_ms=delay)
         if response.status_code == 503 and video_data is not None:
-            raise TranslationError('video_gemini_overloaded', 'Gemini tạm quá tải.', retry_after_ms=retry_delay_ms(response, cap_ms=None))
-        if response.status_code in (400, 401, 403, 404):
-            raise TranslationError('provider_configuration', 'Kiểm tra khóa API, quyền truy cập và tên mô hình trong Cài đặt.')
+            raise TranslationError('video_gemini_overloaded', 'Gemini tạm quá tải.', retry_after_ms=retry_delay_ms(response, fallback_ms=3000, cap_ms=None))
+        if response.status_code in (401, 403):
+            raise TranslationError('provider_configuration', 'Khóa Gemini API không hợp lệ hoặc không có quyền truy cập (HTTP 401/403). Kiểm tra khóa trong Cài đặt.')
+        if response.status_code == 404:
+            suggested = _suggested_model_from_404(response)
+            raise TranslationError('provider_configuration', f'Mô hình "{model}" không khả dụng trên tài khoản này (HTTP 404). Hãy đổi mã model sang "{suggested}" trong Cài đặt.')
+        if response.status_code == 400:
+            raise TranslationError('provider_configuration', 'Yêu cầu Gemini chưa hợp lệ (HTTP 400). Kiểm tra khóa API và mã model trong Cài đặt.')
         if response.status_code >= 400:
             raise TranslationError('provider_unavailable', 'Gemini tạm thời không sẵn sàng. Hãy thử lại sau.')
         if request_key_id == self.cooldown_key:
@@ -274,10 +304,21 @@ class GeminiProvider:
         parse_started = time.monotonic()
         try:
             body = response.json()
-            candidate = body['candidates'][0]
-            if candidate.get('finishReason') not in (('STOP',) if video_data is not None else (None, 'STOP')):
+            candidates = body.get('candidates') or []
+            if not candidates:
+                block_reason = (body.get('promptFeedback') or {}).get('blockReason')
+                if block_reason:
+                    raise TranslationError('content_blocked', 'Gemini chặn nội dung lời thoại ở đoạn này.')
+                raise ValueError('No candidates')
+            candidate = candidates[0]
+            finish = candidate.get('finishReason')
+            if finish in ('SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII'):
+                raise TranslationError('content_blocked', 'Gemini chặn nội dung lời thoại ở đoạn này.')
+            if finish not in (('STOP',) if video_data is not None else (None, 'STOP')):
                 raise ValueError('Incomplete or blocked output')
-            text = ''.join(p.get('text', '') for p in candidate['content']['parts'] if not p.get('thought'))
+            text = ''.join(p.get('text', '') for p in candidate['content']['parts'] if not p.get('thought')).strip()
+            if text.startswith('```'):
+                text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text, flags=re.IGNORECASE).strip()
             output = json.loads(text)['translations']
             translations = valid_mappings(output, video_data['targets']) if video_data is not None else validate_translations(output, len(texts))
             usage = body.get('usageMetadata', {})
@@ -291,6 +332,8 @@ class GeminiProvider:
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     timing.diagnostic(name, value)
             return translations, usage.get('promptTokenCount', 0), usage.get('candidatesTokenCount', 0)
+        except TranslationError:
+            raise
         except (KeyError, IndexError, ValueError, TypeError):
             raise TranslationError('invalid_response', 'Gemini chưa trả đủ bản dịch. Hãy thử lại.') from None
         finally:
@@ -301,20 +344,25 @@ class GeminiProvider:
         if not key:
             return False, 'Chưa có khóa Gemini.'
         target = model.strip() if isinstance(model, str) else ''
-        url = (f'https://generativelanguage.googleapis.com/v1beta/models/{target}'
-               if re.fullmatch(r'gemini-[a-z0-9.-]{1,90}', target)
-               else 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1')
+        valid_model = bool(re.fullmatch(r'gemini-[a-z0-9.-]{1,90}', target))
+        verify_model = target if valid_model else 'gemini-3.5-flash-lite'
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{verify_model}:countTokens'
         try:
-            response = await self.client.get(url, headers={'x-goog-api-key': key}, timeout=10.)
+            response = await self.client.post(
+                url,
+                headers={'x-goog-api-key': key},
+                json={'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}]},
+                timeout=10.,
+            )
         except httpx.HTTPError:
             return False, 'Không kết nối được tới máy chủ Google để kiểm thử khóa. Kiểm tra Internet.'
         if response.status_code == 200:
-            return True, (f'Kiểm thử thành công: Google đã xác thực khóa Gemini và model {target}.'
-                          if target else 'Kiểm thử thành công: Google đã xác thực khóa Gemini.')
+            return True, f'Kiểm thử thành công: Google đã xác thực khóa Gemini và model {verify_model}.'
         if response.status_code in (400, 401, 403):
-            return False, 'Khóa Gemini không hợp lệ hoặc không có quyền truy cập.'
+            return False, f'Khóa Gemini không hợp lệ hoặc không có quyền truy cập (HTTP {response.status_code}).'
         if response.status_code == 404:
-            return False, f'Khóa hợp lệ nhưng không tìm thấy model "{target}" trên Google Gemini.'
+            suggested = _suggested_model_from_404(response)
+            return False, f'Khóa hợp lệ nhưng model "{verify_model}" không còn khả dụng. Hãy đổi sang "{suggested}".'
         if response.status_code == 429:
             return False, 'Khóa đã nhận nhưng Google đang giới hạn lượt gọi (429).'
         return False, f'Google trả về mã {response.status_code} khi kiểm thử khóa.'

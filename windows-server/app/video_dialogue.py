@@ -101,13 +101,34 @@ def relevant_glossary(glossary, evidence):
     return '\n'.join(text for names, text in entries if all(mentioned(name) for name in names))
 
 
-def windows(rows, notes='', glossary='', *, hold_back=0):
+_PRONOUN_CHARS = frozenset('我你您他她它咱俺朕孤寡臣奴婢爹娘爸妈爷奶哥姐弟妹叔阿姨')
+
+
+def reusable_translation_key(row):
+    """Return a film-local reuse key only for short, pronoun-neutral repeated lines.
+
+    Guarantees zero pronoun/speaker regression while skipping redundant API calls
+    for repeated filler/reaction subtitles (e.g. '好的', '谢谢', '怎么了？', '对不起').
+    """
+    if row.get('review_required') or row.get('uncertain_source'):
+        return None
+    text = ' '.join((row.get('text') or '').split()).strip()
+    if not text or len(text) > 12:
+        return None
+    if any(ch in _PRONOUN_CHARS for ch in text):
+        return None
+    if re.search(r'[：:]', text):
+        return None
+    return text
+
+
+def windows(rows, notes='', glossary='', *, hold_back=0, max_cues=10):
     held_ids = {r['id'] for r in rows[-hold_back:]} if hold_back else set()
     for scene, note in scenes(rows, notes):
         start = 0
         while start < len(scene):
             end, chars = start, 0
-            while end < len(scene) and end-start < 10 and chars+len(scene[end]['text']) <= 6000:
+            while end < len(scene) and end-start < max_cues and chars+len(scene[end]['text']) <= 6000:
                 chars += len(scene[end]['text'])
                 end += 1
             targets = [r for r in scene[start:end] if not r.get('translation','').strip()

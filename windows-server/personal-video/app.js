@@ -1355,6 +1355,9 @@ function renderJobs(jobs) {
     if (job.early_drafts && !job.extraction_complete && p.translated) {
       card.append(element('p', 'Phụ đề nháp đang tự động cập nhật trong lúc quét phim.'));
     }
+    if (job.progress?.waiting_reason && active) {
+      card.append(element('p', `⏳ ${job.progress.waiting_reason}`, 'meta'));
+    }
     if (job.error) card.append(element('p', job.error, 'error'));
 
     const actions = element('div', undefined, 'job-actions');
@@ -1730,7 +1733,7 @@ function updateControls() {
   if (locked) reason = uploading ? 'Đang đưa phim vào dự án…' : 'Đang có phim đang xử lý.';
   else if (!current.media_ready) reason = 'Chưa tìm thấy FFmpeg/ffprobe trên máy.';
   else if (gemini && !current.gemini_ready) reason = 'Dán khóa Gemini ở trên rồi bấm "Lưu & thử".';
-  else if (gemini && !modelValue) reason = 'Nhập mã model Gemini (ví dụ: gemini-2.5-flash).';
+  else if (gemini && !modelValue) reason = 'Nhập mã model Gemini (ví dụ: gemini-3.5-flash-lite).';
   else if (gemini && !modelValid) reason = 'Mã model Gemini cần bắt đầu bằng "gemini-".';
   else if (provider === 'gemini' && $('fallback').checked && !current.account.plan_enabled) reason = 'Bật tự chuyển ChatGPT cần đăng nhập và cấp quyền gói ChatGPT.';
   else if (!gemini && (!current.account.plan_enabled || !current.account.model)) reason = 'Cần kết nối ChatGPT và chọn model.';

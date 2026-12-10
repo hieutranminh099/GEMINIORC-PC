@@ -370,3 +370,144 @@ async def test_translate_button_preserves_reported_speech_on_source_only_fixture
     assert len(sent) == len(cues) == 15
     assert [r['text'] for r in sent] == [r.text for r in cues]
     assert all('speaker_label' not in r for r in sent)
+
+
+@pytest.mark.anyio
+async def test_aq_key_verifies_via_count_tokens_and_handles_deprecated_model():
+    from app.provider import GeminiProvider, TranslationError
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url), request.headers.get('x-goog-api-key'),
+                     json.loads(request.content.decode('utf-8')) if request.content else None))
+        if 'gemini-2.5-flash' in str(request.url):
+            return httpx.Response(404, json={'error': {
+                'code': 404, 'status': 'NOT_FOUND',
+                'message': 'This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite.'
+            }})
+        if request.url.path.endswith(':countTokens'):
+            return httpx.Response(200, json={'totalTokens': 2})
+        return httpx.Response(200, json={
+            'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps({
+                'translations': [{'id': 'c1', 'translation': 'Xin chào'}]
+            })}]}}],
+            'usageMetadata': {'promptTokenCount': 10, 'candidatesTokenCount': 5},
+        })
+
+    aq_key = 'AQ.Ab8RN6SyntheticStudioTestKey1234567890_abcdefg'
+    provider = GeminiProvider(lambda: aq_key, transport=httpx.MockTransport(handler))
+    try:
+        ok_old, msg_old = await provider.verify_key('gemini-2.5-flash')
+        assert ok_old is False
+        assert 'gemini-3.5-flash-lite' in msg_old
+
+        ok, msg = await provider.verify_key('gemini-3.5-flash-lite')
+        assert ok is True
+        assert seen[-1][0] == 'POST'
+        assert seen[-1][1] == 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:countTokens'
+        assert seen[-1][2] == aq_key
+
+        translated, usage = await provider.translate_rows(
+            [{'id': 'c1', 'text': '你好'}], 'zh', {'context': [], 'turn_order': ['c1']}, 'gemini-3.5-flash-lite')
+        assert translated == {'c1': 'Xin chào'}
+        assert usage['provider_calls'] == 1
+        assert seen[-1][1] == 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
+
+        with pytest.raises(TranslationError) as exc:
+            await provider.translate_rows(
+                [{'id': 'c1', 'text': '你好'}], 'zh', {'context': [], 'turn_order': ['c1']}, 'gemini-2.5-flash')
+        assert exc.value.code == 'provider_configuration'
+        assert 'gemini-3.5-flash-lite' in str(exc.value)
+    finally:
+        await provider.close()
+
+
+@pytest.mark.anyio
+async def test_phase1_repeat_cache_skips_pronoun_neutral_and_keeps_pronouns(tmp_path, monkeypatch):
+    import app.personal_video as pv
+    monkeypatch.setattr(pv, 'LONG_OCR_REQUEST_INTERVAL', 0.)
+    sent_ids = []
+
+    class FakeGemini:
+        configured = True
+        async def translate_rows(self, targets, source, dialogue, model):
+            sent_ids.extend(t['id'] for t in targets)
+            return {t['id']: 'Vi:' + t['text'] for t in targets}, {'input_tokens': 10, 'output_tokens': 5}
+        async def close(self):
+            pass
+
+    runtime = PersonalVideoRuntime(tmp_path, client=FakePlan(), gemini=FakeGemini())
+    job = dict(long_ocr=True, options={'source': 'zh'}, progress={'ai_calls': 0, 'cache_hits': 0})
+    rows = [
+        dict(id='c1', start_ms=0, end_ms=1000, text='谢谢', translation='Cảm ơn'),
+        dict(id='c2', start_ms=1000, end_ms=2000, text='我错了', translation='Tôi sai rồi'),
+        dict(id='c3', start_ms=2000, end_ms=3000, text='谢谢', translation=''),
+        dict(id='c4', start_ms=3000, end_ms=4000, text='我错了', translation=''),
+    ]
+
+    class Service:
+        async def _write_timeline(self, job, rows):
+            pass
+        async def _save(self, job):
+            pass
+
+    async def ready(stage):
+        pass
+
+    try:
+        await runtime.manager.translate_timeline(Service(), job, rows, ready)
+        assert rows[2]['translation'] == 'Cảm ơn'
+        assert rows[2]['translation_provider'] == 'gemini_cache'
+        assert job['progress']['cache_hits'] == 1
+        assert sent_ids == ['c4']
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_phase2_balanced_multi_key_runs_batches_in_parallel(tmp_path, monkeypatch):
+    import app.personal_video as pv
+    monkeypatch.setattr(pv, 'LONG_OCR_REQUEST_INTERVAL', 0.)
+    in_flight = 0
+    max_in_flight = 0
+
+    class ParallelGemini:
+        configured = True
+        async def translate_rows(self, targets, source, dialogue, model):
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            return {t['id']: 'Vi:' + t['text'] for t in targets}, {'input_tokens': 10, 'output_tokens': 5}
+        async def close(self):
+            pass
+
+    runtime = PersonalVideoRuntime(tmp_path, client=FakePlan(), gemini=ParallelGemini())
+    runtime.vault.configure(
+        slots_updates={1: 'AIzaSySyntheticKeyOne1234567890', 2: 'AIzaSySyntheticKeyTwo1234567890'},
+        mode='BALANCED',
+        model='gemini-3.5-flash-lite',
+    )
+    job = dict(long_ocr=True, options={'source': 'zh'}, progress={'ai_calls': 0, 'cache_hits': 0})
+    # Two separate scenes (5s gap) so windows() yields 2 independent batches
+    rows = [
+        dict(id='s1', start_ms=0, end_ms=1000, text='第一场', translation=''),
+        dict(id='s2', start_ms=7000, end_ms=8000, text='第二场', translation=''),
+    ]
+
+    class Service:
+        async def _write_timeline(self, job, rows):
+            pass
+        async def _save(self, job):
+            pass
+
+    async def ready(stage):
+        pass
+
+    try:
+        await runtime.manager.translate_timeline(Service(), job, rows, ready)
+        assert max_in_flight == 2
+        assert all(r['translation'].startswith('Vi:') for r in rows)
+    finally:
+        await runtime.close()

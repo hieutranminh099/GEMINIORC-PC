@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 import math
@@ -23,7 +24,7 @@ from .gemini_vault import GeminiKeyVault
 from .google_drive_sync import DriveSyncError, GoogleDriveSync
 from .movie_library import MovieLibrary, default_subtitle_style, normalize_subtitle_style
 from .provider import GeminiProvider, TranslationError
-from .video_dialogue import INSTRUCTIONS, cue_text, scenes, translation_schema, windows
+from .video_dialogue import INSTRUCTIONS, cue_text, reusable_translation_key, scenes, translation_schema, windows
 from .video_jobs import _atomic_json
 from .resources import ResourceManager
 from .storage import Store
@@ -32,10 +33,11 @@ from .video_jobs import MAX_VIDEO_BYTES, VideoJobService, VideoOptions
 from .video_media import VideoMediaError, discover_tools, preview_frame, validate_roi
 
 
-LONG_OCR_MAX_CUES = 10
-LONG_OCR_INPUT_BUDGET = 16000
-LONG_OCR_REQUEST_INTERVAL = 1.
+LONG_OCR_MAX_CUES = 20
+LONG_OCR_INPUT_BUDGET = 28000
+LONG_OCR_REQUEST_INTERVAL = 0.4
 LONG_OCR_ATTEMPTS = 3
+LONG_OCR_OVERLOAD_EXTRA_RETRIES = 2
 LONG_OCR_MAX_RETRY_WAIT = 60.
 
 
@@ -60,11 +62,12 @@ class PersonalVideoManager:
         self.waits = saved.get('deadlines', saved)
         self.wait_reasons = saved.get('reasons', {})
         self.checkpoint_model = client.selected_model
-        self.resources = ResourceManager(slots=1)
+        self.resources = ResourceManager(slots=3, max_video=3)
         self.memory = TranslationMemoryManager(store)
         self.revision = 0
         self.contexts = {}
         self.next_gemini_request = 0.
+        self.next_key_request = {}
 
     @property
     def configured(self):
@@ -93,10 +96,18 @@ class PersonalVideoManager:
                 slot, selected_key = (self.vault.next_key() if self.vault else (1, ''))
                 if selected_key:
                     self.active_gemini_key = selected_key
+                    key_wait = self.next_key_request.get(slot, 0.) - time.monotonic()
+                    if key_wait > 0:
+                        await asyncio.sleep(key_wait)
+                    self.next_key_request[slot] = time.monotonic() + LONG_OCR_REQUEST_INTERVAL
                 if on_send:
                     on_send()
                 try:
-                    result = await self.gemini.translate_rows(targets, source, dialogue, self.gemini_model)
+                    if selected_key and 'api_key' in inspect.signature(self.gemini.translate_rows).parameters:
+                        result = await self.gemini.translate_rows(
+                            targets, source, dialogue, self.gemini_model, api_key=selected_key)
+                    else:
+                        result = await self.gemini.translate_rows(targets, source, dialogue, self.gemini_model)
                 except TranslationError as err:
                     if self.vault and selected_key and err.code in {'quota_exceeded', 'video_gemini_overloaded'}:
                         cd_s = (err.retry_after_ms / 1000) if err.retry_after_ms else 15.
@@ -121,6 +132,15 @@ class PersonalVideoManager:
             raise
 
     def _gemini_delay(self):
+        # In multi-key BALANCED mode with >=2 ready keys, per-key pacing handles
+        # throttling inside _request() so concurrent workers don't serialize.
+        multi_balanced = bool(self.vault and self.vault.mode == 'BALANCED' and len(self.vault.slots) >= 2)
+        if self.vault and len(self.vault.slots) > 1 and self.vault.min_cooldown_remaining() <= 0.:
+            _, ready_key = self.vault.next_key()
+            if ready_key and ready_key != self.active_gemini_key:
+                self.active_gemini_key = ready_key
+            if multi_balanced:
+                return max(self.waits.get('gemini', 0) - time.time(), 0.)
         delay = max(self.next_gemini_request - time.monotonic(),
                     self.waits.get('gemini', 0) - time.time(), 0.)
         blocked = getattr(self.gemini, 'availability_error', lambda: None)()
@@ -128,14 +148,47 @@ class PersonalVideoManager:
             delay = max(delay, blocked.retry_after_ms / 1000)
         return delay
 
+    @staticmethod
+    def _apply_local_repeat_cache(job, rows, pending):
+        """Instantly reuse safe, pronoun-neutral translations already completed in this film."""
+        known = {}
+        for row in rows:
+            tr = (row.get('translation') or '').strip()
+            if tr:
+                ck = reusable_translation_key(row)
+                if ck and ck not in known:
+                    known[ck] = tr
+        if not known:
+            return pending, 0
+        hits = 0
+        remaining = []
+        for row in pending:
+            ck = reusable_translation_key(row)
+            if ck and ck in known:
+                row.update(translation=known[ck], quality='draft', translation_provider='gemini_cache')
+                hits += 1
+            else:
+                remaining.append(row)
+        if hits:
+            job['progress']['cache_hits'] = job['progress'].get('cache_hits', 0) + hits
+        return remaining, hits
+
     async def _translate_long_group(self, service, job, rows, group, context, ready, stage, scene_rows=None):
         scene_rows = group if scene_rows is None else scene_rows
         pending = [row for row in group if not row.get('translation', '').strip()
                    and row.get('quality') != 'user_approved']
+        pending, cache_hits = self._apply_local_repeat_cache(job, rows, pending)
+        if cache_hits:
+            if stage == 'translating' and rows:
+                job['progress']['percent'] = round(100 * sum(bool(r.get('translation')) for r in rows) / len(rows), 1)
+            await service._write_timeline(job, rows)
+        if not pending:
+            return
         started = time.monotonic()
         split = False
         try:
             attempt = 0
+            overload_retries = 0
             def count_request():
                 nonlocal attempt
                 attempt += 1
@@ -190,7 +243,19 @@ class PersonalVideoManager:
                         f'Gemini yêu cầu chờ {math.ceil(delay)} giây. Đã lưu tiến độ.',
                         retry_after_ms=math.ceil(delay*1000))
                 if delay:
-                    await asyncio.sleep(delay)
+                    if delay >= 1.5:
+                        job['progress']['waiting_reason'] = f'Đang chờ hạn mức Gemini ({math.ceil(delay)}s)...'
+                        if hasattr(service, '_save'):
+                            await service._save(job)
+                    deadline = time.monotonic() + delay
+                    while True:
+                        await ready(stage)
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        await asyncio.sleep(min(1.0, rem))
+                    if job['progress'].pop('waiting_reason', None) is not None and hasattr(service, '_save'):
+                        await service._save(job)
                     continue
                 await ready(stage)
                 async with self.resources.permit('video'):
@@ -201,6 +266,31 @@ class PersonalVideoManager:
                     except LocalCooldown:
                         continue
                     except TranslationError as error:
+                        if error.code in {'invalid_response', 'content_blocked'}:
+                            if len(pending) > 1:
+                                split = True
+                                middle = len(pending) // 2
+                                await self._translate_long_group(service, job, rows, pending[:middle], context, ready, stage, scene_rows)
+                                await self._translate_long_group(service, job, rows, pending[middle:], context, ready, stage, scene_rows)
+                                return
+                            if error.code == 'content_blocked':
+                                # Isolate a single blocked cue for manual review instead of aborting the whole film.
+                                row = pending[0]
+                                row.update(translation=row['text'], quality='draft', review_required=True,
+                                           translation_provider='gemini')
+                                pending = []
+                                await service._write_timeline(job, rows)
+                                return
+                            if attempt < LONG_OCR_ATTEMPTS:
+                                self.next_gemini_request = max(self.next_gemini_request, time.monotonic() + 2 ** (attempt - 1))
+                                continue
+                            raise
+                        if error.code == 'video_gemini_overloaded' and overload_retries < LONG_OCR_OVERLOAD_EXTRA_RETRIES:
+                            overload_retries += 1
+                            attempt = max(0, attempt - 1)
+                            self.next_gemini_request = max(self.next_gemini_request,
+                                time.monotonic() + (error.retry_after_ms / 1000 if error.retry_after_ms else 3.))
+                            continue
                         if (attempt == LONG_OCR_ATTEMPTS or error.code not in
                                 {'quota_exceeded', 'video_gemini_overloaded', 'provider_unavailable'}):
                             raise
@@ -227,11 +317,26 @@ class PersonalVideoManager:
     async def translate_timeline(self, service, job, rows, ready, *, draft=False, horizon=None):
         source = job['options']['source']
         visible = rows if horizon is None else rows[:horizon]
+        stage = 'extracting' if draft else 'translating'
+        if job.get('long_ocr'):
+            batch_windows = list(windows(visible, job.get('scene_notes', ''), job.get('film_glossary', ''),
+                                         hold_back=2 if draft else 0, max_cues=LONG_OCR_MAX_CUES))
+            concurrency = (min(3, len(self.vault.slots))
+                           if (self.vault and self.vault.mode == 'BALANCED' and len(self.vault.slots) >= 2)
+                           else 1)
+            if concurrency > 1 and len(batch_windows) > 1:
+                sem = asyncio.Semaphore(concurrency)
+                async def _run_one(grp, ctx):
+                    async with sem:
+                        await self._translate_long_group(service, job, rows, grp, ctx, ready, stage)
+                await asyncio.gather(*(_run_one(grp, ctx) for grp, ctx in batch_windows))
+            else:
+                for group, context in batch_windows:
+                    await self._translate_long_group(service, job, rows, group, context, ready, stage)
+            if not draft and any(not r.get('translation','').strip() for r in rows):
+                raise VideoMediaError('untranslated', 'Còn câu chưa có bản dịch. Kiểm tra timeline trước khi xuất.')
+            return
         for group, context in windows(visible, job.get('scene_notes', ''), job.get('film_glossary', ''), hold_back=2 if draft else 0):
-            stage = 'extracting' if draft else 'translating'
-            if job.get('long_ocr'):
-                await self._translate_long_group(service, job, rows, group, context, ready, stage)
-                continue
             await ready(stage)
             targets = [cue_text(r) for r in group]
             provider = job.get('active_provider', 'chatgpt')
@@ -312,7 +417,15 @@ class PersonalVideoRuntime:
     async def prepare(self, job):
         provider = job.get('active_provider', 'chatgpt')
         self.manager.route = provider
-        self.manager.gemini_model = job.get('gemini_model', '')
+        selected_model = job.get('gemini_model', '')
+        vault_model = getattr(self.vault, 'model', '')
+        if provider == 'gemini' and vault_model and (
+                not selected_model
+                or (selected_model == 'gemini-2.5-flash' and vault_model != selected_model)
+                or job.get('error_code') == 'provider_configuration'):
+            selected_model = vault_model
+            job['gemini_model'] = selected_model
+        self.manager.gemini_model = selected_model
         if not self.manager.configured:
             raise ChatGPTError('CHATGPT_PLAN_DISABLED' if provider=='chatgpt' else 'no_api_key',
                                'Chưa cấp quyền cho nhà cung cấp đã chọn.')
@@ -542,11 +655,18 @@ def personal_video_app(runtime, static_path):
     @app.exception_handler(ChatGPTError)
     @app.exception_handler(VideoMediaError)
     @app.exception_handler(DriveSyncError)
+    @app.exception_handler(TranslationError)
     async def failure(request, error):
         from fastapi.responses import JSONResponse
         code = getattr(error, 'code', 'error')
         return JSONResponse(status_code=409 if code == 'video_busy' else 400,
             content=dict(error=str(error), code=code, needs_auth=bool(getattr(error, 'needs_auth', False))))
+
+    @app.exception_handler(Exception)
+    async def unexpected_failure(request, error):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=500,
+            content=dict(error='Lỗi nội bộ máy chủ cục bộ. Hãy thử lại.', code='internal_error', needs_auth=False))
 
     @app.get('/')
     async def index():

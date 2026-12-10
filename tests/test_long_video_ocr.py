@@ -173,14 +173,17 @@ async def test_input_budget_and_send_interval_are_independent_of_cue_cap(tmp_pat
         pass
 
     try:
+        rows = [dict(id=str(i), text='中' * 2000) for i in range(5)]
+        # Verify byte-budget split still triggers independently of cue cap.
         await runtime.manager._translate_long_group(Service(), job, rows, rows, {}, ready, 'translating')
-        assert sum(size for _, size in calls) == 3
+        assert sum(size for _, size in calls) == 5
         assert len(calls) == 2 and calls[1][0] - calls[0][0] >= .024
         calls.clear()
-        rows = [dict(id=str(i), text='中') for i in range(11)]
+        over_cap = personal_video.LONG_OCR_MAX_CUES + 1
+        rows = [dict(id=str(i), text=f'句{i}') for i in range(over_cap)]
         await runtime.manager._translate_long_group(Service(), job, rows, rows, {}, ready, 'translating')
-        assert len(calls) == 2 and sum(size for _, size in calls) == 11
-        assert max(size for _, size in calls) <= 10
+        assert len(calls) == 2 and sum(size for _, size in calls) == over_cap
+        assert max(size for _, size in calls) <= personal_video.LONG_OCR_MAX_CUES
     finally:
         await runtime.close()
 

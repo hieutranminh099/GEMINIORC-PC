@@ -49,7 +49,7 @@ class GeminiKeyVault:
         self.slots: dict[int, str] = {}
         self.verified: dict[int, bool] = {}
         self.mode: str = 'PRIMARY_ONLY'
-        self.model: str = 'gemini-2.5-flash'
+        self.model: str = 'gemini-3.5-flash-lite'
         self.sync_drive: bool = True
         self.updated_at: int = 0
         self.account_email: str = ''
@@ -123,7 +123,11 @@ class GeminiKeyVault:
         if not remote_slots:
             return False
         if not self.slots or remote_ts > self.updated_at:
+            previous_model = self.model
             self._apply_dict(remote, mark_verified=False)
+            # Never downgrade a working newer model back to deprecated gemini-2.5-flash from an older APK.
+            if self.model == 'gemini-2.5-flash' and previous_model and previous_model != 'gemini-2.5-flash':
+                self.model = previous_model
             self._save()
             return True
         return False
